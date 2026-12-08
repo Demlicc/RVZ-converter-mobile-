@@ -1,0 +1,6 @@
+{
+  "name": "RVZ Converter",
+  "description": "Reiner Wii Disc-Image Converter für .rvz zu .iso und .wbfs mit FAT32-Splitting und Dolphin-inspiriertem Workflow.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

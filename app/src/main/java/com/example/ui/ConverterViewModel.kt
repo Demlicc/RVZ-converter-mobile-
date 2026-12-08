@@ -1,0 +1,386 @@
+package com.example.ui
+
+import android.app.Application
+import android.net.Uri
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.model.ConversionJobState
+import com.example.model.ConversionLogEntry
+import com.example.model.ConversionOptions
+import com.example.model.DiscConversionStatus
+import com.example.model.LogLevel
+import com.example.model.SortColumn
+import com.example.model.TargetFormat
+import com.example.model.WiiDiscItem
+import com.example.worker.DiscConversionWorker
+import com.example.worker.DiscConverterEngine
+import com.example.worker.PreviewDiscCatalog
+import com.example.worker.WiiDiscHeaderParser
+import com.example.worker.WorkerEvent
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicLong
+
+data class ConverterUiState(
+    val discs: List<WiiDiscItem> = emptyList(),
+    val searchQuery: String = "",
+    val sortColumn: SortColumn = SortColumn.TITLE,
+    val sortAscending: Boolean = true,
+    val isScanningFiles: Boolean = false,
+    val options: ConversionOptions = ConversionOptions(),
+    val conversionDialogVisible: Boolean = false,
+    val conversionTargetIds: List<String> = emptyList(),
+    val jobState: ConversionJobState = ConversionJobState(),
+    val inspectedDisc: WiiDiscItem? = null,
+    val statusBarMessage: String = "Bereit · Keine Dateien in Warteschlange",
+) {
+    val filteredDiscs: List<WiiDiscItem>
+        get() {
+            val query = searchQuery.trim().lowercase()
+            val filtered = if (query.isEmpty()) {
+                discs
+            } else {
+                discs.filter {
+                    it.gameTitle.lowercase().contains(query) ||
+                        it.gameId.lowercase().contains(query) ||
+                        it.fileName.lowercase().contains(query)
+                }
+            }
+
+            val comparator: Comparator<WiiDiscItem> = when (sortColumn) {
+                SortColumn.TITLE -> compareBy { it.gameTitle.lowercase() }
+                SortColumn.GAME_ID -> compareBy { it.gameId }
+                SortColumn.REGION -> compareBy { it.region.code }
+                SortColumn.SIZE -> compareBy { it.sourceSizeBytes }
+            }
+            return if (sortAscending) filtered.sortedWith(comparator) else filtered.sortedWith(comparator.reversed())
+        }
+
+    val totalSourceBytes: Long
+        get() = discs.sumOf { it.sourceSizeBytes }
+}
+
+class ConverterViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val worker: DiscConverterEngine = DiscConversionWorker()
+    private val logIdCounter = AtomicLong(1L)
+    private var conversionJob: Job? = null
+
+    private val _uiState = MutableStateFlow(ConverterUiState())
+    val uiState: StateFlow<ConverterUiState> = _uiState.asStateFlow()
+
+    fun addFilesFromUris(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        val context = getApplication<Application>()
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isScanningFiles = true,
+                    statusBarMessage = "Lese Disc-Header (${uris.size} Datei(en))…",
+                )
+            }
+            val parsedItems = uris.mapNotNull { uri ->
+                WiiDiscHeaderParser.parseUri(context, uri)
+            }
+            appendDiscs(parsedItems)
+        }
+    }
+
+    fun addFolderFromTreeUri(treeUri: Uri) {
+        val context = getApplication<Application>()
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isScanningFiles = true,
+                    statusBarMessage = "Durchsuche Ordner nach Wii Disc-Images…",
+                )
+            }
+            val foundItems = WiiDiscHeaderParser.scanFolderTree(context, treeUri)
+            appendDiscs(foundItems)
+        }
+    }
+
+    fun loadPreviewCatalog() {
+        val samples = PreviewDiscCatalog.loadSampleBatch()
+        _uiState.update { state ->
+            val existingIds = state.discs.map { it.id }.toSet()
+            val merged = state.discs + samples.filterNot { it.id in existingIds }
+            state.copy(
+                discs = merged,
+                statusBarMessage = "Vorschau-Bibliothek geladen (${merged.size} Disc-Images)",
+            )
+        }
+    }
+
+    private fun appendDiscs(newItems: List<WiiDiscItem>) {
+        _uiState.update { state ->
+            val existingKeys = state.discs.map { "${it.fileName}_${it.sourceSizeBytes}" }.toSet()
+            val uniqueNew = newItems.filterNot { "${it.fileName}_${it.sourceSizeBytes}" in existingKeys }
+            val updated = state.discs + uniqueNew
+            val msg = if (uniqueNew.isEmpty()) {
+                "Keine neuen unterstützten Disc-Images gefunden (.rvz/.wia/.iso/.wbfs)"
+            } else {
+                "${uniqueNew.size} Disc-Image(s) hinzugefügt"
+            }
+            state.copy(
+                discs = updated,
+                isScanningFiles = false,
+                statusBarMessage = msg,
+            )
+        }
+    }
+
+    fun removeDisc(discId: String) {
+        _uiState.update { state ->
+            val updated = state.discs.filterNot { it.id == discId }
+            state.copy(
+                discs = updated,
+                statusBarMessage = if (updated.isEmpty()) "Liste geleert" else "${updated.size} Datei(en) geladen",
+            )
+        }
+    }
+
+    fun clearAllDiscs() {
+        if (_uiState.value.jobState.isRunning) return
+        _uiState.update {
+            it.copy(
+                discs = emptyList(),
+                statusBarMessage = "Warteschlange geleert",
+            )
+        }
+    }
+
+    fun updateSearchQuery(query: String) {
+        _uiState.update { it.copy(searchQuery = query) }
+    }
+
+    fun toggleSort(column: SortColumn) {
+        _uiState.update { state ->
+            if (state.sortColumn == column) {
+                state.copy(sortAscending = !state.sortAscending)
+            } else {
+                state.copy(sortColumn = column, sortAscending = true)
+            }
+        }
+    }
+
+    fun inspectDisc(disc: WiiDiscItem?) {
+        _uiState.update { it.copy(inspectedDisc = disc) }
+    }
+
+    fun openSingleConversionDialog(disc: WiiDiscItem) {
+        _uiState.update {
+            it.copy(
+                conversionDialogVisible = true,
+                conversionTargetIds = listOf(disc.id),
+                jobState = ConversionJobState(targetItems = listOf(disc)),
+            )
+        }
+    }
+
+    fun openBatchConversionDialog() {
+        val allDiscs = _uiState.value.discs
+        if (allDiscs.isEmpty()) return
+        _uiState.update {
+            it.copy(
+                conversionDialogVisible = true,
+                conversionTargetIds = allDiscs.map { d -> d.id },
+                jobState = ConversionJobState(targetItems = allDiscs),
+            )
+        }
+    }
+
+    fun dismissConversionDialog() {
+        if (_uiState.value.jobState.isRunning) return
+        _uiState.update {
+            it.copy(
+                conversionDialogVisible = false,
+                jobState = ConversionJobState(),
+            )
+        }
+    }
+
+    fun setTargetFormat(format: TargetFormat) {
+        _uiState.update {
+            it.copy(options = it.options.copy(targetFormat = format))
+        }
+    }
+
+    fun setTargetFolder(treeUri: Uri) {
+        val context = getApplication<Application>()
+        val label = WiiDiscHeaderParser.resolveFolderDisplayName(context, treeUri)
+        _uiState.update {
+            it.copy(
+                options = it.options.copy(
+                    targetFolderUri = treeUri,
+                    targetFolderLabel = label,
+                ),
+            )
+        }
+    }
+
+    fun setFat32Split(enabled: Boolean) {
+        _uiState.update { it.copy(options = it.options.copy(enableFat32Split = enabled)) }
+    }
+
+    fun setVerifyIntegrity(enabled: Boolean) {
+        _uiState.update { it.copy(options = it.options.copy(verifyIntegrity = enabled)) }
+    }
+
+    fun setScrubUpdatePartition(enabled: Boolean) {
+        _uiState.update { it.copy(options = it.options.copy(scrubUpdatePartition = enabled)) }
+    }
+
+    fun startConversion() {
+        val state = _uiState.value
+        if (state.jobState.isRunning) return
+
+        val targets = state.discs.filter { it.id in state.conversionTargetIds }
+        if (targets.isEmpty()) return
+
+        val options = state.options
+        val context = getApplication<Application>()
+
+        _uiState.update { current ->
+            current.copy(
+                discs = current.discs.map { d ->
+                    if (d.id in current.conversionTargetIds) {
+                        d.copy(status = DiscConversionStatus.QUEUED, progress = 0f, outputSummary = null)
+                    } else d
+                },
+                jobState = ConversionJobState(
+                    isRunning = true,
+                    isFinished = false,
+                    isCancelled = false,
+                    targetItems = targets,
+                    totalItems = targets.size,
+                    currentFileName = targets.first().fileName,
+                    currentPhaseLabel = "Initialisiere Worker…",
+                    logs = emptyList(),
+                ),
+                statusBarMessage = "Konvertierung gestartet (${targets.size} Datei(en))…",
+            )
+        }
+
+        conversionJob = viewModelScope.launch {
+            worker.convertBatch(context, targets, options).collect { event ->
+                when (event) {
+                    is WorkerEvent.ItemStatusUpdated -> {
+                        _uiState.update { s ->
+                            s.copy(
+                                discs = s.discs.map { item ->
+                                    if (item.id == event.itemId) {
+                                        item.copy(
+                                            status = event.status,
+                                            progress = event.progress,
+                                            outputSummary = event.outputSummary ?: item.outputSummary,
+                                        )
+                                    } else item
+                                },
+                            )
+                        }
+                    }
+
+                    is WorkerEvent.ProgressTick -> {
+                        _uiState.update { s ->
+                            s.copy(
+                                jobState = s.jobState.copy(
+                                    currentItemIndex = event.itemIndex,
+                                    totalItems = event.totalItems,
+                                    currentFileName = event.fileName,
+                                    currentPhaseLabel = event.phaseLabel,
+                                    currentFileProgress = event.fileProgress,
+                                    overallProgress = event.overallProgress,
+                                    speedMbPerSec = event.speedMbPerSec,
+                                    etaSeconds = event.etaSeconds,
+                                ),
+                                statusBarMessage = String.format(
+                                    java.util.Locale.US,
+                                    "Konvertiere %d/%d · %.1f MB/s",
+                                    event.itemIndex + 1,
+                                    event.totalItems,
+                                    event.speedMbPerSec,
+                                ),
+                            )
+                        }
+                    }
+
+                    is WorkerEvent.LogEmitted -> {
+                        val entry = ConversionLogEntry(
+                            id = logIdCounter.getAndIncrement(),
+                            timestamp = event.timestamp,
+                            level = event.level,
+                            message = event.message,
+                        )
+                        _uiState.update { s ->
+                            s.copy(
+                                jobState = s.jobState.copy(
+                                    logs = (s.jobState.logs + entry).takeLast(120),
+                                ),
+                            )
+                        }
+                    }
+
+                    is WorkerEvent.BatchFinished -> {
+                        _uiState.update { s ->
+                            s.copy(
+                                jobState = s.jobState.copy(
+                                    isRunning = false,
+                                    isFinished = true,
+                                    overallProgress = 1f,
+                                    currentFileProgress = 1f,
+                                    etaSeconds = 0L,
+                                    completedCount = event.completedCount,
+                                    failedCount = event.failedCount,
+                                    currentPhaseLabel = if (event.failedCount == 0) {
+                                        "Alle Konvertierungen abgeschlossen"
+                                    } else {
+                                        "${event.completedCount} abgeschlossen, ${event.failedCount} fehlgeschlagen"
+                                    },
+                                ),
+                                statusBarMessage = "Fertig · ${event.completedCount} konvertiert" +
+                                    if (event.failedCount > 0) ", ${event.failedCount} fehlgeschlagen" else "",
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun cancelConversion() {
+        conversionJob?.cancel()
+        conversionJob = null
+        _uiState.update { s ->
+            val cancelLog = ConversionLogEntry(
+                id = logIdCounter.getAndIncrement(),
+                timestamp = "--:--:--",
+                level = LogLevel.WARNING,
+                message = "Konvertierung durch Benutzer abgebrochen.",
+            )
+            s.copy(
+                discs = s.discs.map { d ->
+                    if (d.status == DiscConversionStatus.QUEUED ||
+                        d.status == DiscConversionStatus.VERIFYING ||
+                        d.status == DiscConversionStatus.CONVERTING ||
+                        d.status == DiscConversionStatus.SPLITTING
+                    ) {
+                        d.copy(status = DiscConversionStatus.CANCELLED)
+                    } else d
+                },
+                jobState = s.jobState.copy(
+                    isRunning = false,
+                    isFinished = true,
+                    isCancelled = true,
+                    currentPhaseLabel = "Vorgang abgebrochen",
+                    logs = s.jobState.logs + cancelLog,
+                ),
+                statusBarMessage = "Konvertierung abgebrochen",
+            )
+        }
+    }
+}
