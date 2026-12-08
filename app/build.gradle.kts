@@ -1,4 +1,5 @@
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
+import java.io.File
 
 plugins {
   alias(libs.plugins.android.application)
@@ -6,6 +7,47 @@ plugins {
   alias(libs.plugins.google.devtools.ksp)
   alias(libs.plugins.secrets)
   alias(libs.plugins.google.services)
+}
+
+val debugKeystoreFile: File = rootProject.file("debug.keystore")
+
+val ensureDebugKeystore by tasks.registering {
+  outputs.file(debugKeystoreFile)
+  doLast {
+    if (!debugKeystoreFile.exists()) {
+      debugKeystoreFile.parentFile?.mkdirs()
+      val isWindows = System.getProperty("os.name").lowercase().contains("win")
+      val keytoolCmd = if (isWindows) "keytool.exe" else "keytool"
+      val process = ProcessBuilder(
+        keytoolCmd,
+        "-genkeypair",
+        "-v",
+        "-keystore",
+        debugKeystoreFile.absolutePath,
+        "-storepass",
+        "android",
+        "-alias",
+        "androiddebugkey",
+        "-keypass",
+        "android",
+        "-keyalg",
+        "RSA",
+        "-keysize",
+        "2048",
+        "-validity",
+        "10000",
+        "-dname",
+        "CN=Android Debug,O=Android,C=US"
+      )
+        .inheritIO()
+        .start()
+
+      val exitCode = process.waitFor()
+      if (exitCode != 0) {
+        throw GradleException("Failed to generate debug.keystore (exit code $exitCode)")
+      }
+    }
+  }
 }
 
 android {
@@ -33,7 +75,7 @@ android {
       keyPassword = System.getenv("KEY_PASSWORD")
     }
     create("debugConfig") {
-      storeFile = file("${rootDir}/debug.keystore")
+      storeFile = debugKeystoreFile
       storePassword = "android"
       keyAlias = "androiddebugkey"
       keyPassword = "android"
@@ -55,18 +97,28 @@ android {
       signingConfig = signingConfigs.getByName("debugConfig")
     }
   }
+
   compileOptions {
     sourceCompatibility = JavaVersion.VERSION_11
     targetCompatibility = JavaVersion.VERSION_11
   }
+
   buildFeatures {
     compose = true
     buildConfig = true
   }
+
   testOptions { unitTests { isIncludeAndroidResources = true } }
+
   dependenciesInfo {
     includeInApk = false
     includeInBundle = true
+  }
+}
+
+tasks.configureEach {
+  if (name == "validateSigningDebug" || name.startsWith("packageDebug")) {
+    dependsOn(ensureDebugKeystore)
   }
 }
 
