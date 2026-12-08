@@ -10,20 +10,28 @@ plugins {
 }
 
 val debugKeystoreFile: File = rootProject.file("debug.keystore")
+val debugKeystorePath: String = debugKeystoreFile.absolutePath
+val debugKeystoreParentPath: String? = debugKeystoreFile.parentFile?.absolutePath
+val isWindowsOs: Boolean = System.getProperty("os.name").lowercase().contains("win")
 
 val ensureDebugKeystore by tasks.registering {
   outputs.file(debugKeystoreFile)
+  val keystorePath = debugKeystorePath
+  val parentPath = debugKeystoreParentPath
+  val windows = isWindowsOs
   doLast {
-    if (!debugKeystoreFile.exists()) {
-      debugKeystoreFile.parentFile?.mkdirs()
-      val isWindows = System.getProperty("os.name").lowercase().contains("win")
-      val keytoolCmd = if (isWindows) "keytool.exe" else "keytool"
+    val targetFile = File(keystorePath)
+    if (!targetFile.exists()) {
+      if (parentPath != null) {
+        File(parentPath).mkdirs()
+      }
+      val keytoolCmd = if (windows) "keytool.exe" else "keytool"
       val process = ProcessBuilder(
         keytoolCmd,
         "-genkeypair",
         "-v",
         "-keystore",
-        debugKeystoreFile.absolutePath,
+        keystorePath,
         "-storepass",
         "android",
         "-alias",
