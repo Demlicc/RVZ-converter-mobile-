@@ -62,6 +62,9 @@ data class ConverterUiState(
 
     val totalSourceBytes: Long
         get() = discs.sumOf { it.sourceSizeBytes }
+
+    val isPreviewMode: Boolean
+        get() = discs.isNotEmpty() && discs.any { it.isPreviewSample }
 }
 
 class ConverterViewModel(application: Application) : AndroidViewModel(application) {
@@ -149,7 +152,24 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update {
             it.copy(
                 discs = emptyList(),
+                searchQuery = "",
                 statusBarMessage = "Warteschlange geleert",
+            )
+        }
+    }
+
+    fun exitPreviewToStart() {
+        if (_uiState.value.jobState.isRunning) return
+        _uiState.update { state ->
+            val remainingLocal = state.discs.filterNot { it.isPreviewSample }
+            state.copy(
+                discs = remainingLocal,
+                searchQuery = "",
+                statusBarMessage = if (remainingLocal.isEmpty()) {
+                    "Bereit · Keine Dateien in Warteschlange"
+                } else {
+                    "Vorschau beendet · ${remainingLocal.size} lokale Datei(en)"
+                },
             )
         }
     }

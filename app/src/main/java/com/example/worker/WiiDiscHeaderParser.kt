@@ -142,18 +142,22 @@ object WiiDiscHeaderParser {
         var estimatedIso = WiiDiscItem.WII_SINGLE_LAYER_ISO_BYTES
 
         if (isRvz || isWia) {
-            // In WIA/RVZ header: wia_file_head_t is 0x48 bytes; wia_disc_t follows.
-            // disc_size is at 0x48 + 0x0C (uint64 big-endian), dhead (first 0x80 bytes of disc) starts at 0x48 + 0x18 = 0x60.
-            if (bytesRead >= 0xC0) {
-                val discSize = ByteBuffer.wrap(bytes, 0x54, 8).order(ByteOrder.BIG_ENDIAN).long
-                if (discSize in 1_000_000_000L..10_000_000_000L) {
-                    estimatedIso = discSize
+            // Exact Dolphin WIA/RVZ layout:
+            // wia_file_head_t (0x48 bytes): iso_file_size at 0x24 (u64 BE)
+            // wia_disc_t (starts at 0x48): compression at 0x4C (u32), chunk_size at 0x54 (u32),
+            // dhead (first 0x80 bytes of Wii disc) starts at 0x58 -> Game ID at 0x58, Title at 0x78
+            if (bytesRead >= 0x30) {
+                val isoFileSize = ByteBuffer.wrap(bytes, 0x24, 8).order(ByteOrder.BIG_ENDIAN).long
+                if (isoFileSize in 1_000_000_000L..10_000_000_000L) {
+                    estimatedIso = isoFileSize
                 }
-                val candidateId = readAscii(bytes, 0x60, 6)
+            }
+            if (bytesRead >= 0xB8) {
+                val candidateId = readAscii(bytes, 0x58, 6)
                 if (isValidGameId(candidateId)) {
                     extractedGameId = candidateId
                 }
-                val candidateTitle = readNullTerminatedAscii(bytes, 0x80, 64)
+                val candidateTitle = readNullTerminatedAscii(bytes, 0x78, 64)
                 if (candidateTitle.length >= 2) {
                     extractedTitle = candidateTitle
                 }

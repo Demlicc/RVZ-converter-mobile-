@@ -3,6 +3,7 @@ package com.example.ui
 import android.content.ClipDescription
 import android.content.Intent
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -138,6 +139,10 @@ fun RvzConverterScreen(
         openSourceFolderLauncher.launch(null)
     }
 
+    BackHandler(enabled = uiState.isPreviewMode && !uiState.jobState.isRunning) {
+        viewModel.exitPreviewToStart()
+    }
+
     BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
@@ -165,12 +170,14 @@ fun RvzConverterScreen(
         ) {
             DolphinTopToolbar(
                 hasDiscs = uiState.discs.isNotEmpty(),
+                isPreviewMode = uiState.isPreviewMode,
                 isBusy = uiState.jobState.isRunning,
                 isWideLayout = isWideLayout,
                 onAddFiles = triggerAddFiles,
                 onAddFolder = triggerAddFolder,
                 onConvertAll = { viewModel.openBatchConversionDialog() },
                 onClearList = { viewModel.clearAllDiscs() },
+                onExitPreview = { viewModel.exitPreviewToStart() },
             )
 
             if (uiState.isScanningFiles) {

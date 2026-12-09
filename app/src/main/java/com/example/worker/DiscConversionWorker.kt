@@ -9,6 +9,11 @@ import com.example.model.LogLevel
 import com.example.model.TargetFormat
 import com.example.model.WiiDiscItem
 import com.example.model.formatByteSize
+import com.example.worker.codec.FileChannelSeekableSource
+import com.example.worker.codec.RvzWiaDecoder
+import com.example.worker.codec.SeekableByteSource
+import com.example.worker.codec.WbfsCodec
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -78,7 +83,7 @@ class DiscConversionWorker : DiscConverterEngine {
 
         emitLog(
             level = LogLevel.INFO,
-            message = "Worker gestartet: $total Datei(en) -> ${options.targetFormat.name}" +
+            message = "Konverter gestartet: $total Datei(en) -> ${options.targetFormat.name}" +
                 if (options.targetFormat == TargetFormat.WBFS && options.enableFat32Split) " (FAT32-Split aktiv)" else "",
             emit = ::emit,
         )
@@ -88,10 +93,10 @@ class DiscConversionWorker : DiscConverterEngine {
             emit(WorkerEvent.ItemStatusUpdated(item.id, DiscConversionStatus.QUEUED, 0f))
 
             val cliPreview = CliCommandBuilder.buildCommandPreview(item, options)
-            emitLog(LogLevel.INFO, "[$index/${total}] Exec: $cliPreview", ::emit)
+            emitLog(LogLevel.INFO, "[${index + 1}/${total}] Pipeline: $cliPreview", ::emit)
 
             val success = if (item.sourceUri != null && !item.isPreviewSample) {
-                processRealSafItem(context, item, index, total, options, ::emit)
+                processRealDiscFile(context, item, index, total, options, ::emit)
             } else {
                 processPreviewSimulation(item, index, total, options, ::emit)
             }
@@ -111,7 +116,35 @@ class DiscConversionWorker : DiscConverterEngine {
         emit(WorkerEvent.BatchFinished(completedCount = completed, failedCount = failed))
     }.flowOn(Dispatchers.IO)
 
-    private suspend fun processRealSafItem(
+    private enum class SourceContainerFormat {
+        RVZ_OR_WIA,
+        WBFS,
+        WII_ISO,
+        UNKNOWN,
+    }
+
+    private fun detectSourceFormat(source: SeekableByteSource): SourceContainerFormat {
+        val head = source.readExactAt(0L, 0x20)
+        if (head.size >= 4) {
+            val isRvz = head[0] == 'R'.code.toByte() && head[1] == 'V'.code.toByte() && head[2] == 'Z'.code.toByte() && head[3] == 0x01.toByte()
+            val isWia = head[0] == 'W'.code.toByte() && head[1] == 'I'.code.toByte() && head[2] == 'A'.code.toByte() && head[3] == 0x01.toByte()
+            if (isRvz || isWia) return SourceContainerFormat.RVZ_OR_WIA
+
+            val isWbfs = head[0] == 'W'.code.toByte() && head[1] == 'B'.code.toByte() && head[2] == 'F'.code.toByte() && head[3] == 'S'.code.toByte()
+            if (isWbfs) return SourceContainerFormat.WBFS
+        }
+        if (head.size >= 0x1C &&
+            head[0x18] == 0x5D.toByte() &&
+            head[0x19] == 0x1C.toByte() &&
+            head[0x1A] == 0x9E.toByte() &&
+            head[0x1B] == 0xA3.toByte()
+        ) {
+            return SourceContainerFormat.WII_ISO
+        }
+        return SourceContainerFormat.UNKNOWN
+    }
+
+    private suspend fun processRealDiscFile(
         context: Context,
         item: WiiDiscItem,
         index: Int,
@@ -120,115 +153,445 @@ class DiscConversionWorker : DiscConverterEngine {
         emit: suspend (WorkerEvent) -> Unit,
     ): Boolean {
         val sourceUri = item.sourceUri ?: return false
-        val resolver = context.contentResolver
         val outputNames = CliCommandBuilder.buildOutputFileNames(item, options)
         val primaryName = outputNames.first()
-        val splitSize = WiiDiscItem.FAT32_SPLIT_THRESHOLD_BYTES
 
         return try {
-            if (options.verifyIntegrity) {
-                emit(WorkerEvent.ItemStatusUpdated(item.id, DiscConversionStatus.VERIFYING, 0.05f))
-                emitLog(LogLevel.INFO, "${item.gameId}: Prüfe Disc-Header & CRC32-Integrität…", emit)
-            } else {
-                emit(WorkerEvent.ItemStatusUpdated(item.id, DiscConversionStatus.CONVERTING, 0.05f))
-            }
+            emit(WorkerEvent.ItemStatusUpdated(item.id, DiscConversionStatus.VERIFYING, 0.02f))
+            emitLog(LogLevel.INFO, "${item.gameId}: Öffne Eingabe-Container via FileChannel…", emit)
 
-            val totalBytes = item.sourceSizeBytes.coerceAtLeast(1L)
-            var processedBytes = 0L
-            var partIndex = 0
-            var currentPartBytes = 0L
-            val crc32 = CRC32()
-            val startTimeNs = System.nanoTime()
+            FileChannelSeekableSource.openUri(context, sourceUri).use { source ->
+                val format = detectSourceFormat(source)
+                emitLog(LogLevel.INFO, "${item.gameId}: Erkanntes Quellformat: ${format.name} (${formatByteSize(source.size)})", emit)
 
-            var currentOutStream: OutputStream? = openOutputStreamForPart(
-                context = context,
-                targetFolderUri = options.targetFolderUri,
-                baseName = primaryName,
-                partIndex = partIndex,
-                targetFormat = options.targetFormat,
-            )
-
-            val buffer = ByteArray(256 * 1024)
-            resolver.openInputStream(sourceUri)?.use { input ->
-                while (true) {
-                    coroutineContext.ensureActive()
-                    val read = input.read(buffer)
-                    if (read <= 0) break
-
-                    if (options.verifyIntegrity) {
-                        crc32.update(buffer, 0, read)
-                    }
-
-                    if (options.targetFormat == TargetFormat.WBFS &&
-                        options.enableFat32Split &&
-                        currentPartBytes + read > splitSize
-                    ) {
-                        currentOutStream?.flush()
-                        currentOutStream?.close()
-                        partIndex++
-                        currentPartBytes = 0L
-                        emitLog(
-                            LogLevel.WARNING,
-                            "${item.gameId}: 4-GB-FAT32-Grenze erreicht -> erstelle Teil .wbf$partIndex",
-                            emit,
-                        )
-                        currentOutStream = openOutputStreamForPart(
+                when (format) {
+                    SourceContainerFormat.RVZ_OR_WIA -> {
+                        convertRvzOrWia(
                             context = context,
-                            targetFolderUri = options.targetFolderUri,
-                            baseName = primaryName,
-                            partIndex = partIndex,
-                            targetFormat = options.targetFormat,
+                            source = source,
+                            item = item,
+                            primaryName = primaryName,
+                            index = index,
+                            total = total,
+                            options = options,
+                            emit = emit,
                         )
                     }
 
-                    currentOutStream?.write(buffer, 0, read)
-                    currentPartBytes += read
-                    processedBytes += read
-
-                    val progress = (processedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
-                    val elapsedSec = ((System.nanoTime() - startTimeNs) / 1_000_000_000.0).coerceAtLeast(0.05)
-                    val speedMbSec = (processedBytes / (1024.0 * 1024.0)) / elapsedSec
-                    val remainingBytes = (totalBytes - processedBytes).coerceAtLeast(0L)
-                    val etaSec = if (speedMbSec > 0.1) {
-                        ((remainingBytes / (1024.0 * 1024.0)) / speedMbSec).roundToLong()
-                    } else 0L
-
-                    val overall = ((index + progress) / total.toFloat()).coerceIn(0f, 1f)
-                    val status = if (partIndex > 0) DiscConversionStatus.SPLITTING else DiscConversionStatus.CONVERTING
-                    emit(WorkerEvent.ItemStatusUpdated(item.id, status, progress))
-                    emit(
-                        WorkerEvent.ProgressTick(
-                            itemIndex = index,
-                            totalItems = total,
-                            fileName = item.fileName,
-                            phaseLabel = if (partIndex > 0) "FAT32-Teil .wbf$partIndex wird geschrieben" else "Stream-Konvertierung (${options.targetFormat.name})",
-                            fileProgress = progress,
-                            overallProgress = overall,
-                            speedMbPerSec = speedMbSec,
-                            etaSeconds = etaSec,
+                    SourceContainerFormat.WII_ISO -> {
+                        convertRawIso(
+                            context = context,
+                            source = source,
+                            item = item,
+                            primaryName = primaryName,
+                            index = index,
+                            total = total,
+                            options = options,
+                            emit = emit,
                         )
-                    )
+                    }
+
+                    SourceContainerFormat.WBFS -> {
+                        convertWbfsSource(
+                            context = context,
+                            source = source,
+                            item = item,
+                            primaryName = primaryName,
+                            index = index,
+                            total = total,
+                            options = options,
+                            emit = emit,
+                        )
+                    }
+
+                    SourceContainerFormat.UNKNOWN -> {
+                        error("Unbekanntes Disc-Image-Format (erwartet RVZ, WIA, WBFS oder Wii-ISO).")
+                    }
                 }
-            } ?: error("Eingabestream konnte nicht geöffnet werden.")
-
-            currentOutStream?.flush()
-            currentOutStream?.close()
-
-            val crcHex = if (options.verifyIntegrity) {
-                " · CRC32 ${crc32.value.toString(16).uppercase(Locale.US)}"
-            } else ""
-            val summary = "${outputNames.joinToString(" + ")} (${formatByteSize(processedBytes)})$crcHex"
-            emit(WorkerEvent.ItemStatusUpdated(item.id, DiscConversionStatus.COMPLETED, 1f, summary))
-            emitLog(LogLevel.SUCCESS, "${item.gameTitle} abgeschlossen -> $summary", emit)
+            }
             true
-        } catch (e: kotlinx.coroutines.CancellationException) {
+        } catch (e: CancellationException) {
             emit(WorkerEvent.ItemStatusUpdated(item.id, DiscConversionStatus.CANCELLED, 0f))
             emitLog(LogLevel.WARNING, "${item.fileName}: Vorgang durch Benutzer abgebrochen.", emit)
             throw e
         } catch (e: Exception) {
             emit(WorkerEvent.ItemStatusUpdated(item.id, DiscConversionStatus.FAILED, 0f, e.message))
-            emitLog(LogLevel.ERROR, "${item.fileName}: Fehler (${e.message ?: "Unbekannt"})", emit)
+            emitLog(LogLevel.ERROR, "${item.fileName}: Konvertierungsfehler (${e.message ?: "Unbekannt"})", emit)
             false
+        }
+    }
+
+    private suspend fun convertRvzOrWia(
+        context: Context,
+        source: SeekableByteSource,
+        item: WiiDiscItem,
+        primaryName: String,
+        index: Int,
+        total: Int,
+        options: ConversionOptions,
+        emit: suspend (WorkerEvent) -> Unit,
+    ) {
+        val decoder = RvzWiaDecoder(source)
+        val meta = decoder.readAndVerifyArchive(verifyHashes = options.verifyIntegrity)
+        if (options.verifyIntegrity) {
+            if (!meta.headerIntegrityVerified) {
+                error("SHA-1 Header-Verifizierung fehlgeschlagen! Datei ist möglicherweise beschädigt.")
+            }
+            emitLog(
+                LogLevel.INFO,
+                "${item.gameId}: SHA-1 Integrität OK (${meta.discHeader.compression.label}, Chunk=${meta.discHeader.chunkSize / 1024} KiB, Partitionen=${meta.partitions.size})",
+                emit,
+            )
+        }
+
+        val isoSize = meta.fileHeader.isoFileSize
+        val startNs = System.nanoTime()
+
+        when (options.targetFormat) {
+            TargetFormat.ISO -> {
+                val crc32 = CRC32()
+                var writtenBytes = 0L
+                val outName = "${primaryName.substringBeforeLast('.')}.iso"
+                openOutputStreamForPart(context, options.targetFolderUri, outName, 0).use { out ->
+                    decoder.streamDiscAsIso(meta) { _, bytes, len ->
+                        coroutineContext.ensureActive()
+                        out.write(bytes, 0, len)
+                        if (options.verifyIntegrity) crc32.update(bytes, 0, len)
+                        writtenBytes += len
+                        emitProgress(
+                            item = item,
+                            index = index,
+                            total = total,
+                            bytesDone = writtenBytes,
+                            bytesTotal = isoSize,
+                            startNs = startNs,
+                            phaseLabel = "Dekomprimiere ${meta.discHeader.compression.label} -> ISO",
+                            status = DiscConversionStatus.CONVERTING,
+                            emit = emit,
+                        )
+                    }
+                    out.flush()
+                }
+                val crcSuffix = if (options.verifyIntegrity) " · CRC32 ${crc32.value.toString(16).uppercase(Locale.US)}" else ""
+                val summary = "$outName (${formatByteSize(writtenBytes)})$crcSuffix"
+                emit(WorkerEvent.ItemStatusUpdated(item.id, DiscConversionStatus.COMPLETED, 1f, summary))
+                emitLog(LogLevel.SUCCESS, "${item.gameTitle} -> $summary", emit)
+            }
+
+            TargetFormat.WBFS -> {
+                val partitions = WbfsCodec.readWiiPartitionTable { off, len ->
+                    decoder.readDiscBlock(meta, off, len)
+                }
+                val keptBlocks = WbfsCodec.computeKeptBlockIndices(
+                    isoFileSize = isoSize,
+                    partitions = partitions,
+                    scrubUpdatePartition = options.scrubUpdatePartition,
+                )
+                if (options.scrubUpdatePartition) {
+                    val skippedUpdates = partitions.count { it.type != 0 }
+                    emitLog(
+                        LogLevel.INFO,
+                        "${item.gameId}: Partition-Scrubbing aktiv ($skippedUpdates Update/Channel-Partition(en) übersprungen, ${keptBlocks.size} WBFS-Blöcke behalten).",
+                        emit,
+                    )
+                }
+
+                val discHeader256 = decoder.readDiscBlock(meta, 0L, 0x100)
+                val sink = SafSplitOutputSink(context, options.targetFolderUri, primaryName)
+                var lastPartNotified = 0
+                val result = sink.use {
+                    WbfsCodec.writeWbfsContainer(
+                        isoFileSize = isoSize,
+                        discHeader256 = discHeader256,
+                        keptBlockIndices = keptBlocks,
+                        enableFat32Split = options.enableFat32Split,
+                        verifyCrc32 = options.verifyIntegrity,
+                        readBlock = { blockIdx, blockSize ->
+                            coroutineContext.ensureActive()
+                            val off = blockIdx.toLong() * blockSize
+                            val len = minOf(blockSize.toLong(), isoSize - off).toInt().coerceAtLeast(0)
+                            if (len == 0) ByteArray(blockSize) else decoder.readDiscBlock(meta, off, len)
+                        },
+                        sink = sink,
+                        onProgress = { blocksDone, totalBlocks, partIdx, bytesWritten ->
+                            if (partIdx > lastPartNotified) {
+                                lastPartNotified = partIdx
+                                emitLog(
+                                    LogLevel.WARNING,
+                                    "${item.gameId}: 4-GiB FAT32-Grenze erreicht -> schreibe Segment .wbf$partIdx",
+                                    emit,
+                                )
+                            }
+                            emitProgress(
+                                item = item,
+                                index = index,
+                                total = total,
+                                bytesDone = blocksDone.toLong(),
+                                bytesTotal = totalBlocks.toLong().coerceAtLeast(1L),
+                                startNs = startNs,
+                                phaseLabel = if (partIdx > 0) "FAT32-Splitting: Schreibe .wbf$partIdx" else "Schreibe WBFS-Blöcke ($blocksDone/$totalBlocks)",
+                                status = if (partIdx > 0) DiscConversionStatus.SPLITTING else DiscConversionStatus.CONVERTING,
+                                emit = emit,
+                                overrideWrittenBytesForSpeed = bytesWritten,
+                            )
+                        },
+                    )
+                }
+                val partLabel = if (result.partCount > 1) "${result.partCount} Teile (FAT32-Split)" else primaryName
+                val crcSuffix = result.crc32Value?.let { " · CRC32 ${it.toString(16).uppercase(Locale.US)}" } ?: ""
+                val summary = "$partLabel · ${formatByteSize(result.totalBytesWritten)}$crcSuffix"
+                emit(WorkerEvent.ItemStatusUpdated(item.id, DiscConversionStatus.COMPLETED, 1f, summary))
+                emitLog(LogLevel.SUCCESS, "${item.gameTitle} -> $summary", emit)
+            }
+        }
+    }
+
+    private suspend fun convertRawIso(
+        context: Context,
+        source: SeekableByteSource,
+        item: WiiDiscItem,
+        primaryName: String,
+        index: Int,
+        total: Int,
+        options: ConversionOptions,
+        emit: suspend (WorkerEvent) -> Unit,
+    ) {
+        val isoSize = source.size
+        val startNs = System.nanoTime()
+
+        when (options.targetFormat) {
+            TargetFormat.ISO -> {
+                val outName = "${primaryName.substringBeforeLast('.')}.iso"
+                val crc32 = CRC32()
+                val buf = ByteArray(256 * 1024)
+                var pos = 0L
+                openOutputStreamForPart(context, options.targetFolderUri, outName, 0).use { out ->
+                    while (pos < isoSize) {
+                        coroutineContext.ensureActive()
+                        val read = source.readAt(pos, buf, 0, buf.size)
+                        if (read <= 0) break
+                        out.write(buf, 0, read)
+                        if (options.verifyIntegrity) crc32.update(buf, 0, read)
+                        pos += read
+                        emitProgress(
+                            item = item,
+                            index = index,
+                            total = total,
+                            bytesDone = pos,
+                            bytesTotal = isoSize,
+                            startNs = startNs,
+                            phaseLabel = "Kopiere & verifiziere ISO",
+                            status = DiscConversionStatus.CONVERTING,
+                            emit = emit,
+                        )
+                    }
+                    out.flush()
+                }
+                val crcSuffix = if (options.verifyIntegrity) " · CRC32 ${crc32.value.toString(16).uppercase(Locale.US)}" else ""
+                val summary = "$outName (${formatByteSize(pos)})$crcSuffix"
+                emit(WorkerEvent.ItemStatusUpdated(item.id, DiscConversionStatus.COMPLETED, 1f, summary))
+                emitLog(LogLevel.SUCCESS, "${item.gameTitle} -> $summary", emit)
+            }
+
+            TargetFormat.WBFS -> {
+                val partitions = WbfsCodec.readWiiPartitionTable { off, len ->
+                    source.readExactAt(off, len)
+                }
+                val keptBlocks = WbfsCodec.computeKeptBlockIndices(
+                    isoFileSize = isoSize,
+                    partitions = partitions,
+                    scrubUpdatePartition = options.scrubUpdatePartition,
+                )
+                val discHeader256 = source.readExactAt(0L, 0x100)
+                val sink = SafSplitOutputSink(context, options.targetFolderUri, primaryName)
+                var lastPartNotified = 0
+                val result = sink.use {
+                    WbfsCodec.writeWbfsContainer(
+                        isoFileSize = isoSize,
+                        discHeader256 = discHeader256,
+                        keptBlockIndices = keptBlocks,
+                        enableFat32Split = options.enableFat32Split,
+                        verifyCrc32 = options.verifyIntegrity,
+                        readBlock = { blockIdx, blockSize ->
+                            coroutineContext.ensureActive()
+                            val off = blockIdx.toLong() * blockSize
+                            val len = minOf(blockSize.toLong(), isoSize - off).toInt().coerceAtLeast(0)
+                            if (len == 0) ByteArray(blockSize) else source.readExactAt(off, len)
+                        },
+                        sink = sink,
+                        onProgress = { blocksDone, totalBlocks, partIdx, bytesWritten ->
+                            if (partIdx > lastPartNotified) {
+                                lastPartNotified = partIdx
+                                emitLog(
+                                    LogLevel.WARNING,
+                                    "${item.gameId}: 4-GiB FAT32-Grenze erreicht -> schreibe Segment .wbf$partIdx",
+                                    emit,
+                                )
+                            }
+                            emitProgress(
+                                item = item,
+                                index = index,
+                                total = total,
+                                bytesDone = blocksDone.toLong(),
+                                bytesTotal = totalBlocks.toLong().coerceAtLeast(1L),
+                                startNs = startNs,
+                                phaseLabel = if (partIdx > 0) "FAT32-Splitting: Schreibe .wbf$partIdx" else "ISO -> WBFS ($blocksDone/$totalBlocks Blöcke)",
+                                status = if (partIdx > 0) DiscConversionStatus.SPLITTING else DiscConversionStatus.CONVERTING,
+                                emit = emit,
+                                overrideWrittenBytesForSpeed = bytesWritten,
+                            )
+                        },
+                    )
+                }
+                val partLabel = if (result.partCount > 1) "${result.partCount} Teile (FAT32-Split)" else primaryName
+                val crcSuffix = result.crc32Value?.let { " · CRC32 ${it.toString(16).uppercase(Locale.US)}" } ?: ""
+                val summary = "$partLabel · ${formatByteSize(result.totalBytesWritten)}$crcSuffix"
+                emit(WorkerEvent.ItemStatusUpdated(item.id, DiscConversionStatus.COMPLETED, 1f, summary))
+                emitLog(LogLevel.SUCCESS, "${item.gameTitle} -> $summary", emit)
+            }
+        }
+    }
+
+    private suspend fun convertWbfsSource(
+        context: Context,
+        source: SeekableByteSource,
+        item: WiiDiscItem,
+        primaryName: String,
+        index: Int,
+        total: Int,
+        options: ConversionOptions,
+        emit: suspend (WorkerEvent) -> Unit,
+    ) {
+        val startNs = System.nanoTime()
+        if (options.targetFormat == TargetFormat.ISO) {
+            val outName = "${primaryName.substringBeforeLast('.')}.iso"
+            val crc32 = CRC32()
+            var writtenBytes = 0L
+            val estimatedTotal = item.estimatedIsoBytes.coerceAtLeast(WiiDiscItem.WII_SINGLE_LAYER_ISO_BYTES)
+            openOutputStreamForPart(context, options.targetFolderUri, outName, 0).use { out ->
+                WbfsCodec.streamWbfsAsIso(partSources = listOf(source)) { _, bytes, len ->
+                    coroutineContext.ensureActive()
+                    out.write(bytes, 0, len)
+                    if (options.verifyIntegrity) crc32.update(bytes, 0, len)
+                    writtenBytes += len
+                    emitProgress(
+                        item = item,
+                        index = index,
+                        total = total,
+                        bytesDone = writtenBytes,
+                        bytesTotal = estimatedTotal,
+                        startNs = startNs,
+                        phaseLabel = "Rekonstruiere ISO aus WBFS-Sektoren",
+                        status = DiscConversionStatus.CONVERTING,
+                        emit = emit,
+                    )
+                }
+                out.flush()
+            }
+            val crcSuffix = if (options.verifyIntegrity) " · CRC32 ${crc32.value.toString(16).uppercase(Locale.US)}" else ""
+            val summary = "$outName (${formatByteSize(writtenBytes)})$crcSuffix"
+            emit(WorkerEvent.ItemStatusUpdated(item.id, DiscConversionStatus.COMPLETED, 1f, summary))
+            emitLog(LogLevel.SUCCESS, "${item.gameTitle} -> $summary", emit)
+        } else {
+            // WBFS -> WBFS (e.g. re-split for FAT32)
+            val sink = SafSplitOutputSink(context, options.targetFolderUri, primaryName)
+            val buf = ByteArray(256 * 1024)
+            var pos = 0L
+            val splitSize = WiiDiscItem.FAT32_SPLIT_THRESHOLD_BYTES
+            var partIndex = 0
+            var currentPartBytes = 0L
+            var outStream = sink.openNextPart(partIndex)
+            val crc32 = CRC32()
+            sink.use {
+                while (pos < source.size) {
+                    coroutineContext.ensureActive()
+                    val read = source.readAt(pos, buf, 0, buf.size)
+                    if (read <= 0) break
+                    if (options.enableFat32Split && currentPartBytes + read > splitSize) {
+                        outStream.flush()
+                        outStream.close()
+                        partIndex++
+                        currentPartBytes = 0L
+                        outStream = sink.openNextPart(partIndex)
+                    }
+                    outStream.write(buf, 0, read)
+                    if (options.verifyIntegrity) crc32.update(buf, 0, read)
+                    currentPartBytes += read
+                    pos += read
+                    emitProgress(
+                        item = item,
+                        index = index,
+                        total = total,
+                        bytesDone = pos,
+                        bytesTotal = source.size,
+                        startNs = startNs,
+                        phaseLabel = if (partIndex > 0) "FAT32-Splitting: .wbf$partIndex" else "Exportiere WBFS",
+                        status = if (partIndex > 0) DiscConversionStatus.SPLITTING else DiscConversionStatus.CONVERTING,
+                        emit = emit,
+                    )
+                }
+                outStream.flush()
+                outStream.close()
+            }
+            val crcSuffix = if (options.verifyIntegrity) " · CRC32 ${crc32.value.toString(16).uppercase(Locale.US)}" else ""
+            val summary = "$primaryName (${formatByteSize(pos)})$crcSuffix"
+            emit(WorkerEvent.ItemStatusUpdated(item.id, DiscConversionStatus.COMPLETED, 1f, summary))
+            emitLog(LogLevel.SUCCESS, "${item.gameTitle} -> $summary", emit)
+        }
+    }
+
+    private suspend fun emitProgress(
+        item: WiiDiscItem,
+        index: Int,
+        total: Int,
+        bytesDone: Long,
+        bytesTotal: Long,
+        startNs: Long,
+        phaseLabel: String,
+        status: DiscConversionStatus,
+        emit: suspend (WorkerEvent) -> Unit,
+        overrideWrittenBytesForSpeed: Long? = null,
+    ) {
+        val progress = (bytesDone.toFloat() / bytesTotal.toFloat().coerceAtLeast(1f)).coerceIn(0f, 1f)
+        val elapsedSec = ((System.nanoTime() - startNs) / 1_000_000_000.0).coerceAtLeast(0.05)
+        val speedSourceBytes = overrideWrittenBytesForSpeed ?: bytesDone
+        val speedMbSec = (speedSourceBytes / (1024.0 * 1024.0)) / elapsedSec
+        val remainingUnits = (bytesTotal - bytesDone).coerceAtLeast(0L)
+        val etaSec = if (progress > 0.01f && remainingUnits > 0L) {
+            ((elapsedSec / progress) * (1.0 - progress)).roundToLong()
+        } else 0L
+
+        val overall = ((index + progress) / total.toFloat()).coerceIn(0f, 1f)
+        emit(WorkerEvent.ItemStatusUpdated(item.id, status, progress))
+        emit(
+            WorkerEvent.ProgressTick(
+                itemIndex = index,
+                totalItems = total,
+                fileName = item.fileName,
+                phaseLabel = phaseLabel,
+                fileProgress = progress,
+                overallProgress = overall,
+                speedMbPerSec = speedMbSec,
+                etaSeconds = etaSec,
+            )
+        )
+    }
+
+    private inner class SafSplitOutputSink(
+        private val context: Context,
+        private val targetFolderUri: Uri?,
+        private val primaryName: String,
+    ) : WbfsCodec.SplitOutputSink {
+        private val opened = mutableListOf<OutputStream>()
+
+        override fun openNextPart(partIndex: Int): OutputStream {
+            val stream = openOutputStreamForPart(context, targetFolderUri, primaryName, partIndex)
+            opened.add(stream)
+            return stream
+        }
+
+        override fun close() {
+            opened.forEach { runCatching { it.close() } }
         }
     }
 
@@ -237,7 +600,6 @@ class DiscConversionWorker : DiscConverterEngine {
         targetFolderUri: Uri?,
         baseName: String,
         partIndex: Int,
-        targetFormat: TargetFormat,
     ): OutputStream {
         val partFileName = if (partIndex == 0) {
             baseName
@@ -287,44 +649,40 @@ class DiscConversionWorker : DiscConverterEngine {
             options.enableFat32Split &&
             item.requiresFat32SplitForWbfs
 
-        // Phase 1: Integrity check
         if (options.verifyIntegrity) {
             emit(WorkerEvent.ItemStatusUpdated(item.id, DiscConversionStatus.VERIFYING, 0.08f))
-            emitLog(LogLevel.INFO, "${item.gameId}: Prüfe RVZ-Header, Block-Hashes & Zertifikat…", emit)
-            delay(280)
+            emitLog(LogLevel.INFO, "${item.gameId}: [Vorschau] Prüfe RVZ-Header, SHA-1 & Zertifikat…", emit)
+            delay(250)
             coroutineContext.ensureActive()
-            emitLog(LogLevel.INFO, "${item.gameId}: Integrität OK (${item.compressionInfo})", emit)
+            emitLog(LogLevel.INFO, "${item.gameId}: [Vorschau] Integrität OK (${item.compressionInfo})", emit)
         }
 
-        // Phase 2: Scrubbing notice for WBFS
         if (options.targetFormat == TargetFormat.WBFS && options.scrubUpdatePartition) {
             emitLog(
                 LogLevel.INFO,
-                "${item.gameId}: Update-Partition (0x01) wird gescrubbt — nur Spielpartition (DATA) behalten.",
+                "${item.gameId}: [Vorschau] Update-Partition (0x01) gescrubbt — nur Spielpartition behalten.",
                 emit,
             )
         }
 
-        // Phase 3: Chunked conversion ticks with realistic MB/s and ETA
-        val steps = 28
+        val steps = 24
         for (step in 1..steps) {
             coroutineContext.ensureActive()
             val fraction = step.toFloat() / steps.toFloat()
-            val speedMbSec = 128.0 + ((step * 17 + index * 11) % 34) - 12.0
+            val speedMbSec = 132.0 + ((step * 17 + index * 11) % 30) - 10.0
             val bytesDone = (targetBytes * fraction).roundToLong()
             val remainingMb = ((targetBytes - bytesDone).coerceAtLeast(0L)) / (1024.0 * 1024.0)
-            // Scaled preview pace (~1.8-2.4s per disc) while computing realistic throughput ETA readout
-            val etaSec = ((remainingMb / speedMbSec) * 0.12).roundToLong().coerceAtLeast(if (step < steps) 1L else 0L)
+            val etaSec = ((remainingMb / speedMbSec) * 0.10).roundToLong().coerceAtLeast(if (step < steps) 1L else 0L)
 
             val isSplittingPhase = willSplit && fraction > 0.56f
             val status = if (isSplittingPhase) DiscConversionStatus.SPLITTING else DiscConversionStatus.CONVERTING
             val phaseLabel = when {
                 isSplittingPhase -> "FAT32-Splitting: Schreibe ${outputNames.last()} (> 4 GB)"
                 options.targetFormat == TargetFormat.ISO -> "Dekomprimiere RVZ -> ISO 1:1 Abbild"
-                else -> "Konvertiere & komprimiere Sparse-Blöcke -> WBFS"
+                else -> "Konvertiere Sparse-Blöcke -> WBFS"
             }
 
-            if (willSplit && step == 16) {
+            if (willSplit && step == 14) {
                 emitLog(
                     LogLevel.WARNING,
                     "${item.gameId}: 4,00 GB FAT32-Schwelle überschritten -> Split in ${outputNames.joinToString(" + ")}",
@@ -346,7 +704,7 @@ class DiscConversionWorker : DiscConverterEngine {
                     etaSeconds = etaSec,
                 )
             )
-            delay(70)
+            delay(65)
         }
 
         val summary = "${outputNames.joinToString(" + ")} · ${formatByteSize(targetBytes)}"

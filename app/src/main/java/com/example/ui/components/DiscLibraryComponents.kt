@@ -99,12 +99,14 @@ import com.example.ui.theme.StatusWarning
 @Composable
 fun DolphinTopToolbar(
     hasDiscs: Boolean,
+    isPreviewMode: Boolean,
     isBusy: Boolean,
     isWideLayout: Boolean,
     onAddFiles: () -> Unit,
     onAddFolder: () -> Unit,
     onConvertAll: () -> Unit,
     onClearList: () -> Unit,
+    onExitPreview: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Surface(
@@ -152,13 +154,32 @@ fun DolphinTopToolbar(
                     }
 
                     Column {
-                        Text(
-                            text = stringResource(R.string.app_name),
-                            style = MaterialTheme.typography.titleLarge,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.app_name),
+                                style = MaterialTheme.typography.titleLarge,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (isPreviewMode) {
+                                Surface(
+                                    color = DolphinBluePrimary.copy(alpha = 0.16f),
+                                    shape = RoundedCornerShape(6.dp),
+                                    border = BorderStroke(1.dp, DolphinBluePrimary.copy(alpha = 0.45f)),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.badge_preview_mode),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = DolphinBluePrimary,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                    )
+                                }
+                            }
+                        }
                         Text(
                             text = stringResource(R.string.app_subtitle),
                             style = MaterialTheme.typography.bodySmall,
@@ -169,7 +190,31 @@ fun DolphinTopToolbar(
                     }
                 }
 
-                if (hasDiscs) {
+                if (isPreviewMode) {
+                    Surface(
+                        onClick = onExitPreview,
+                        enabled = !isBusy,
+                        shape = RoundedCornerShape(10.dp),
+                        color = DolphinSurfaceElevated,
+                        border = BorderStroke(1.dp, DolphinBorder),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("exit_preview_button"),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Close,
+                                contentDescription = "Vorschau schließen und zur Startseite zurück",
+                                tint = if (isBusy) DolphinTextMuted else MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
+                } else if (hasDiscs) {
                     IconButton(
                         onClick = onClearList,
                         enabled = !isBusy,
