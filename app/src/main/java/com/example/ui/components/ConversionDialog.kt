@@ -228,14 +228,28 @@ fun ConversionDialog(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
-                                Text(
-                                    text = options.targetFolderLabel,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
+                                Column(
                                     modifier = Modifier.weight(1f),
-                                )
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = options.targetFolderLabel,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    val pathStr = options.targetFolderPath
+                                    if (pathStr.isNotBlank()) {
+                                        Text(
+                                            text = "Pfad: $pathStr",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = DolphinTextSecondary,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
                                 Spacer(Modifier.width(8.dp))
                                 OutlinedButton(
                                     onClick = onPickTargetFolder,

@@ -40,6 +40,7 @@ import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.NoteAdd
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Transform
 import androidx.compose.material3.Button
@@ -107,7 +108,7 @@ fun DolphinTopToolbar(
     onConvertAll: () -> Unit,
     onClearList: () -> Unit,
     onExitPreview: () -> Unit,
-    onOpenLicense: () -> Unit,
+    onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Surface(
@@ -193,17 +194,17 @@ fun DolphinTopToolbar(
 
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     IconButton(
-                        onClick = onOpenLicense,
+                        onClick = onOpenSettings,
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
-                            .testTag("open_license_dialog_button"),
+                            .testTag("open_settings_dialog_button"),
                     ) {
                         Icon(
-                            imageVector = Icons.Filled.Info,
-                            contentDescription = stringResource(R.string.action_license_info),
+                            imageVector = Icons.Filled.Settings,
+                            contentDescription = stringResource(R.string.action_settings),
                             tint = DolphinTextSecondary,
                         )
                     }
@@ -1008,8 +1009,6 @@ private fun SizeBadge(sizeText: String) {
 
 @Composable
 fun EmptyDiscLibraryState(
-    targetFolderLabel: String,
-    onChangeTargetFolder: () -> Unit,
     onAddFiles: () -> Unit,
     onAddFolder: () -> Unit,
     onLoadPreview: () -> Unit,
@@ -1129,51 +1128,6 @@ fun EmptyDiscLibraryState(
                         color = DolphinBluePrimary,
                     )
                 }
-
-                Surface(
-                    onClick = onChangeTargetFolder,
-                    shape = RoundedCornerShape(10.dp),
-                    color = DolphinObsidian,
-                    border = BorderStroke(1.dp, DolphinBorder),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .minimumInteractiveComponentSize()
-                        .testTag("home_target_folder_chip"),
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.FolderOpen,
-                                contentDescription = null,
-                                tint = DolphinBluePrimary,
-                                modifier = Modifier.size(16.dp),
-                            )
-                            Text(
-                                text = "Zielordner: $targetFolderLabel",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = DolphinTextSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            text = "Ändern",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = DolphinBluePrimary,
-                        )
-                    }
-                }
             }
         }
     }
@@ -1231,9 +1185,9 @@ fun DolphinBottomStatusBar(
             ) {
                 Text(
                     text = if (discCount > 0) {
-                        "$discCount Datei(en) · ${formatByteSize(totalBytes)} · ${targetFormat.name}"
+                        "$discCount · ${formatByteSize(totalBytes)} · ${targetFormat.name}"
                     } else {
-                        "Ziel: ${targetFormat.name} ($targetFolderLabel)"
+                        targetFormat.name
                     },
                     style = MaterialTheme.typography.labelSmall,
                     color = DolphinTextSecondary,

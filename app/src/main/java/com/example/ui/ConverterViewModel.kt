@@ -38,8 +38,13 @@ data class ConverterUiState(
     val jobState: ConversionJobState = ConversionJobState(),
     val inspectedDisc: WiiDiscItem? = null,
     val licenseDialogVisible: Boolean = false,
+    val settingsDialogVisible: Boolean = false,
     val startupFolderDialogVisible: Boolean = false,
     val startupFolderPermissionLost: Boolean = false,
+    val pendingSubfolderPromptUri: Uri? = null,
+    val pendingSubfolderBaseLabel: String = "",
+    val pendingSubfolderBasePath: String = "",
+    val pendingSubfolderPreviewPath: String = "",
     val statusBarMessage: String = "Bereit · Keine Dateien in Warteschlange",
 ) {
     val filteredDiscs: List<WiiDiscItem>
@@ -88,12 +93,15 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
                     options = state.options.copy(
                         targetFolderUri = saved.folderUri,
                         targetFolderLabel = saved.folderLabel,
+                        targetFolderPath = saved.folderPath,
+                        useAppSubfolder = saved.useAppSubfolder,
+                        verifyIntegrity = saved.verifyIntegrity,
                     ),
                     startupFolderDialogVisible = !saved.isSetupCompleted,
                     startupFolderPermissionLost = saved.permissionLost,
                     statusBarMessage = when {
                         saved.permissionLost -> "Ordner-Berechtigung abgelaufen · Zielordner neu wählen"
-                        saved.folderUri != null -> "Bereit · Zielordner: ${saved.folderLabel}"
+                        saved.isSetupCompleted -> "Bereit · Ziel: ${saved.folderPath}"
                         else -> state.statusBarMessage
                     },
                 )
@@ -225,6 +233,14 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update { it.copy(licenseDialogVisible = false) }
     }
 
+    fun openSettingsDialog() {
+        _uiState.update { it.copy(settingsDialogVisible = true) }
+    }
+
+    fun dismissSettingsDialog() {
+        _uiState.update { it.copy(settingsDialogVisible = false) }
+    }
+
     fun openSingleConversionDialog(disc: WiiDiscItem) {
         _uiState.update {
             it.copy(
@@ -265,43 +281,132 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
                 Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
             )
         }
-        val label = WiiDiscHeaderParser.resolveFolderDisplayName(context, treeUri)
+        val baseLabel = OutputFolderPreferences.queryTreeDisplayName(context, treeUri)
+        if (OutputFolderPreferences.isSameAsAppSubfolderName(context, treeUri)) {
+            confirmTargetFolder(treeUri, useAppSubfolder = false)
+            return
+        }
+        val basePath = OutputFolderPreferences.resolveReadableFolderPath(
+            context = context,
+            treeUri = treeUri,
+            useAppSubfolder = false,
+        )
+        val previewWithSubfolder = OutputFolderPreferences.resolveReadableFolderPath(
+            context = context,
+            treeUri = treeUri,
+            useAppSubfolder = true,
+        )
         _uiState.update {
             it.copy(
-                options = it.options.copy(
-                    targetFolderUri = treeUri,
-                    targetFolderLabel = label,
-                ),
-                startupFolderDialogVisible = false,
-                startupFolderPermissionLost = false,
-                statusBarMessage = "Fester Zielordner gespeichert: $label",
+                pendingSubfolderPromptUri = treeUri,
+                pendingSubfolderBaseLabel = baseLabel,
+                pendingSubfolderBasePath = basePath,
+                pendingSubfolderPreviewPath = previewWithSubfolder,
             )
         }
-        viewModelScope.launch {
-            OutputFolderPreferences.saveCustomFolder(context, treeUri, label)
+    }
+
+    fun confirmPendingTargetFolder(createSubfolder: Boolean) {
+        val treeUri = _uiState.value.pendingSubfolderPromptUri ?: return
+        _uiState.update {
+            it.copy(
+                pendingSubfolderPromptUri = null,
+                pendingSubfolderBaseLabel = "",
+                pendingSubfolderBasePath = "",
+                pendingSubfolderPreviewPath = "",
+            )
         }
+        confirmTargetFolder(treeUri, useAppSubfolder = createSubfolder)
+    }
+
+    fun dismissPendingSubfolderPrompt() {
+        _uiState.update {
+            it.copy(
+                pendingSubfolderPromptUri = null,
+                pendingSubfolderBaseLabel = "",
+                pendingSubfolderBasePath = "",
+                pendingSubfolderPreviewPath = "",
+            )
+        }
+    }
+
+    private fun confirmTargetFolder(treeUri: Uri, useAppSubfolder: Boolean) {
+        val context = getApplication<Application>()
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            val baseLabel = OutputFolderPreferences.queryTreeDisplayName(context, treeUri)
+            val subfolderCreatedOrFound = if (useAppSubfolder) {
+                runCatching {
+                    OutputFolderPreferences.ensureAppSubfolderDocumentUri(context, treeUri)
+                    true
+                }.getOrDefault(false)
+            } else {
+                false
+            }
+            val effectiveSubfolder = useAppSubfolder && subfolderCreatedOrFound
+            val resolvedPath = OutputFolderPreferences.resolveReadableFolderPath(
+                context = context,
+                treeUri = treeUri,
+                useAppSubfolder = effectiveSubfolder,
+            )
+            val displayLabel = if (effectiveSubfolder && !baseLabel.equals(ConversionOptions.APP_OUTPUT_SUBFOLDER_NAME, ignoreCase = true)) {
+                "$baseLabel / ${ConversionOptions.APP_OUTPUT_SUBFOLDER_NAME}"
+            } else {
+                baseLabel
+            }
+            OutputFolderPreferences.saveCustomFolder(
+                context = context,
+                treeUri = treeUri,
+                label = displayLabel,
+                path = resolvedPath,
+                useAppSubfolder = effectiveSubfolder,
+            )
+            _uiState.update {
+                it.copy(
+                    options = it.options.copy(
+                        targetFolderUri = treeUri,
+                        targetFolderLabel = displayLabel,
+                        targetFolderPath = resolvedPath,
+                        useAppSubfolder = effectiveSubfolder,
+                    ),
+                    startupFolderDialogVisible = false,
+                    startupFolderPermissionLost = false,
+                    statusBarMessage = "Fester Zielpfad gespeichert: $resolvedPath",
+                )
+            }
+        }
+    }
+
+    fun setUseAppSubfolder(enabled: Boolean) {
+        val currentUri = _uiState.value.options.targetFolderUri ?: return
+        confirmTargetFolder(currentUri, useAppSubfolder = enabled)
     }
 
     fun useDefaultOutputFolder() {
         val context = getApplication<Application>()
-        _uiState.update {
-            it.copy(
-                options = it.options.copy(
-                    targetFolderUri = null,
-                    targetFolderLabel = OutputFolderPreferences.DEFAULT_FOLDER_LABEL,
-                ),
-                startupFolderDialogVisible = false,
-                startupFolderPermissionLost = false,
-                statusBarMessage = "Zielordner gespeichert: ${OutputFolderPreferences.DEFAULT_FOLDER_LABEL}",
-            )
-        }
         viewModelScope.launch {
-            OutputFolderPreferences.saveDefaultAppFolder(context)
+            val defaultPath = OutputFolderPreferences.saveDefaultAppFolder(context)
+            _uiState.update {
+                it.copy(
+                    options = it.options.copy(
+                        targetFolderUri = null,
+                        targetFolderLabel = OutputFolderPreferences.DEFAULT_FOLDER_LABEL,
+                        targetFolderPath = defaultPath,
+                        useAppSubfolder = true,
+                    ),
+                    startupFolderDialogVisible = false,
+                    startupFolderPermissionLost = false,
+                    statusBarMessage = "Zielpfad gespeichert: $defaultPath",
+                )
+            }
         }
     }
 
     fun setVerifyIntegrity(enabled: Boolean) {
         _uiState.update { it.copy(options = it.options.copy(verifyIntegrity = enabled)) }
+        val context = getApplication<Application>()
+        viewModelScope.launch {
+            OutputFolderPreferences.saveVerifyIntegrity(context, enabled)
+        }
     }
 
     fun startConversion() {

@@ -11,7 +11,8 @@ object CliCommandBuilder {
 
     fun buildCommandPreview(item: WiiDiscItem, options: ConversionOptions): String {
         val baseName = item.fileName.substringBeforeLast('.')
-        val targetFolder = options.targetFolderLabel.replace("\"", "")
+        val rawFolder = options.targetFolderPath.ifBlank { options.targetFolderLabel }
+        val targetFolder = rawFolder.replace("\"", "").trimEnd('/')
         val flags = buildList {
             add("dolphin-tool convert")
             add("-i \"${item.fileName}\"")

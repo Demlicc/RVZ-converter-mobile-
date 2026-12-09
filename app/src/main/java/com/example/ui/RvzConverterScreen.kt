@@ -41,9 +41,11 @@ import com.example.ui.components.DiscFilterAndSortBar
 import com.example.ui.components.DiscLibraryList
 import com.example.ui.components.DolphinBottomStatusBar
 import com.example.ui.components.DolphinTopToolbar
+import com.example.ui.components.CreateAppSubfolderPromptDialog
 import com.example.ui.components.EmptyDiscLibraryState
 import com.example.ui.components.HeaderDetailsDialog
 import com.example.ui.components.LicenseInfoDialog
+import com.example.ui.components.SettingsDialog
 import com.example.ui.components.StartupOutputFolderDialog
 import com.example.ui.theme.DolphinBluePrimary
 import com.example.ui.theme.DolphinObsidian
@@ -180,7 +182,7 @@ fun RvzConverterScreen(
                 onConvertAll = { viewModel.openBatchConversionDialog() },
                 onClearList = { viewModel.clearAllDiscs() },
                 onExitPreview = { viewModel.exitPreviewToStart() },
-                onOpenLicense = { viewModel.openLicenseDialog() },
+                onOpenSettings = { viewModel.openSettingsDialog() },
             )
 
             if (uiState.isScanningFiles) {
@@ -198,8 +200,6 @@ fun RvzConverterScreen(
             ) {
                 if (uiState.discs.isEmpty()) {
                     EmptyDiscLibraryState(
-                        targetFolderLabel = uiState.options.targetFolderLabel,
-                        onChangeTargetFolder = { pickTargetFolderLauncher.launch(null) },
                         onAddFiles = triggerAddFiles,
                         onAddFolder = triggerAddFolder,
                         onLoadPreview = { viewModel.loadPreviewCatalog() },
@@ -298,17 +298,40 @@ fun RvzConverterScreen(
         )
     }
 
+    if (uiState.settingsDialogVisible) {
+        SettingsDialog(
+            options = uiState.options,
+            isBusy = uiState.jobState.isRunning,
+            onPickTargetFolder = { pickTargetFolderLauncher.launch(null) },
+            onUseDefaultFolder = { viewModel.useDefaultOutputFolder() },
+            onToggleAppSubfolder = viewModel::setUseAppSubfolder,
+            onToggleIntegrity = viewModel::setVerifyIntegrity,
+            onDismiss = { viewModel.dismissSettingsDialog() },
+        )
+    }
+
     if (uiState.licenseDialogVisible) {
         LicenseInfoDialog(
             onDismiss = { viewModel.dismissLicenseDialog() },
         )
     }
 
-    if (uiState.startupFolderDialogVisible) {
+    if (uiState.startupFolderDialogVisible && uiState.pendingSubfolderPromptUri == null) {
         StartupOutputFolderDialog(
             permissionLost = uiState.startupFolderPermissionLost,
             onPickTargetFolder = { pickTargetFolderLauncher.launch(null) },
             onUseDefaultFolder = { viewModel.useDefaultOutputFolder() },
+        )
+    }
+
+    if (uiState.pendingSubfolderPromptUri != null) {
+        CreateAppSubfolderPromptDialog(
+            baseLabel = uiState.pendingSubfolderBaseLabel,
+            basePath = uiState.pendingSubfolderBasePath,
+            previewPathWithSubfolder = uiState.pendingSubfolderPreviewPath,
+            onCreateAndUseSubfolder = { viewModel.confirmPendingTargetFolder(createSubfolder = true) },
+            onUseMainFolderDirectly = { viewModel.confirmPendingTargetFolder(createSubfolder = false) },
+            onDismiss = { viewModel.dismissPendingSubfolderPrompt() },
         )
     }
 }

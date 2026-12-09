@@ -3,6 +3,7 @@ package com.example.worker
 import android.content.Context
 import android.net.Uri
 import android.provider.DocumentsContract
+import com.example.data.OutputFolderPreferences
 import com.example.model.ConversionOptions
 import com.example.model.DiscConversionStatus
 import com.example.model.LogLevel
@@ -81,9 +82,10 @@ class DiscConversionWorker : DiscConverterEngine {
         var completed = 0
         var failed = 0
 
+        val pathInfo = options.targetFolderPath.ifBlank { options.targetFolderLabel }
         emitLog(
             level = LogLevel.INFO,
-            message = "ISO-Konverter gestartet: $total Datei(en) -> .ISO",
+            message = "ISO-Konverter gestartet: $total Datei(en) -> $pathInfo",
             emit = ::emit,
         )
 
@@ -233,7 +235,7 @@ class DiscConversionWorker : DiscConverterEngine {
         var writtenBytes = 0L
         val outName = "${primaryName.substringBeforeLast('.')}.iso"
 
-        openOutputStream(context, options.targetFolderUri, outName).use { out ->
+        openOutputStream(context, options, outName).use { out ->
             decoder.streamDiscAsIso(meta) { _, bytes, len ->
                 coroutineContext.ensureActive()
                 out.write(bytes, 0, len)
@@ -276,7 +278,7 @@ class DiscConversionWorker : DiscConverterEngine {
         val buf = ByteArray(256 * 1024)
         var pos = 0L
 
-        openOutputStream(context, options.targetFolderUri, outName).use { out ->
+        openOutputStream(context, options, outName).use { out ->
             while (pos < isoSize) {
                 coroutineContext.ensureActive()
                 val read = source.readAt(pos, buf, 0, buf.size)
@@ -347,24 +349,34 @@ class DiscConversionWorker : DiscConverterEngine {
 
     private fun openOutputStream(
         context: Context,
-        targetFolderUri: Uri?,
+        options: ConversionOptions,
         fileName: String,
     ): OutputStream {
+        val targetFolderUri = options.targetFolderUri
         if (targetFolderUri != null) {
-            val docId = DocumentsContract.getTreeDocumentId(targetFolderUri)
-            val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(targetFolderUri, docId)
+            val parentDocUri = if (options.useAppSubfolder) {
+                OutputFolderPreferences.ensureAppSubfolderDocumentUri(
+                    context = context,
+                    treeUri = targetFolderUri,
+                    subfolderName = options.appSubfolderName,
+                )
+            } else {
+                val docId = DocumentsContract.getTreeDocumentId(targetFolderUri)
+                DocumentsContract.buildDocumentUriUsingTree(targetFolderUri, docId)
+            }
             val createdUri = DocumentsContract.createDocument(
                 context.contentResolver,
                 parentDocUri,
                 "application/octet-stream",
                 fileName,
-            ) ?: error("Zieldatei '$fileName' konnte im SAF-Ordner nicht erstellt werden.")
+            ) ?: error("Zieldatei '$fileName' konnte im Zielordner nicht erstellt werden.")
             val rawOut = context.contentResolver.openOutputStream(createdUri)
                 ?: error("OutputStream für '$fileName' nicht verfügbar.")
             return BufferedOutputStream(rawOut, 256 * 1024)
         }
 
-        val exportDir = File(context.getExternalFilesDir(null) ?: context.filesDir, "exports")
+        val dirName = if (options.useAppSubfolder) options.appSubfolderName else "exports"
+        val exportDir = File(context.getExternalFilesDir(null) ?: context.filesDir, dirName)
         if (!exportDir.exists()) exportDir.mkdirs()
         val outFile = File(exportDir, fileName)
         return BufferedOutputStream(outFile.outputStream(), 256 * 1024)

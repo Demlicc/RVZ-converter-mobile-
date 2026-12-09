@@ -39,4 +39,13 @@
     <string name="startup_folder_description">Wähle beim Start einen festen Ordner aus, in dem alle konvertierten .iso-Dateien gespeichert werden. Deine Auswahl wird dauerhaft gespeichert und gilt für alle zukünftigen Konvertierungen.</string>
     <string name="startup_folder_choose_action">Festen Ordner wählen…</string>
     <string name="startup_folder_use_default">App-Verzeichnis nutzen</string>
+    <string name="action_settings">Einstellungen</string>
+    <string name="settings_dialog_title">Einstellungen &amp; Speicherort</string>
+    <string name="settings_folder_section">Fester Zielordner &amp; Pfad</string>
+    <string name="settings_change_folder">Speicherort ändern…</string>
+    <string name="settings_subfolder_title">Unterordner „RVZ Converter“ nutzen</string>
+    <string name="settings_subfolder_subtitle">Erstellt automatisch einen eigenen Ordner unter dem App-Namen im Hauptspeicher</string>
+    <string name="subfolder_prompt_title">Eigenen Ordner erstellen?</string>
+    <string name="subfolder_prompt_confirm">Ja, „RVZ Converter“ erstellen</string>
+    <string name="subfolder_prompt_skip">Nein, direkt hier speichern</string>
 </resources>

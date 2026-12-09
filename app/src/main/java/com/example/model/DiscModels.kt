@@ -83,8 +83,15 @@ data class ConversionOptions(
     val targetFormat: TargetFormat = TargetFormat.ISO,
     val targetFolderUri: Uri? = null,
     val targetFolderLabel: String = "App-Exportverzeichnis (Standard)",
+    val targetFolderPath: String = "",
+    val useAppSubfolder: Boolean = true,
+    val appSubfolderName: String = APP_OUTPUT_SUBFOLDER_NAME,
     val verifyIntegrity: Boolean = true,
-)
+) {
+    companion object {
+        const val APP_OUTPUT_SUBFOLDER_NAME = "RVZ Converter"
+    }
+}
 
 data class ConversionJobState(
     val isRunning: Boolean = false,
