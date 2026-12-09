@@ -126,13 +126,19 @@ object WiiDiscHeaderParser {
             bytes[0x19] == 0x1C.toByte() &&
             bytes[0x1A] == 0x9E.toByte() &&
             bytes[0x1B] == 0xA3.toByte()
+        val hasRawGcMagic = bytesRead >= 0x20 &&
+            bytes[0x1C] == 0xC2.toByte() &&
+            bytes[0x1D] == 0x33.toByte() &&
+            bytes[0x1E] == 0x9F.toByte() &&
+            bytes[0x1F] == 0x3D.toByte()
 
         var extractedGameId: String? = null
         var extractedTitle: String? = null
         var compressionInfo = when {
             isRvz -> "RVZ · Zstandard · 128 KiB Block"
             isWia -> "WIA · Komprimiertes Wii-Archiv"
-            hasRawWiiMagic -> "ISO · Unkomprimiert (1:1)"
+            hasRawWiiMagic -> "ISO · Wii Unkomprimiert (1:1)"
+            hasRawGcMagic -> "ISO · GameCube Unkomprimiert (1:1)"
             else -> inferFormatLabel(fileName)
         }
         var estimatedIso = WiiDiscItem.WII_SINGLE_LAYER_ISO_BYTES
@@ -167,7 +173,7 @@ object WiiDiscHeaderParser {
                 }
                 compressionInfo = "RVZ · $compName · Verifiziert"
             }
-        } else if (hasRawWiiMagic && bytesRead >= 0x60) {
+        } else if ((hasRawWiiMagic || hasRawGcMagic) && bytesRead >= 0x60) {
             val candidateId = readAscii(bytes, 0x00, 6)
             if (isValidGameId(candidateId)) extractedGameId = candidateId
             val candidateTitle = readNullTerminatedAscii(bytes, 0x20, 64)

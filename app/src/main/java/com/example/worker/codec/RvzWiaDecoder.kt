@@ -1,6 +1,11 @@
 package com.example.worker.codec
 
 import com.github.luben.zstd.ZstdInputStream
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
 import org.tukaani.xz.LZMA2InputStream
 import org.tukaani.xz.LZMAInputStream
@@ -10,6 +15,7 @@ import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.MessageDigest
+import java.util.Arrays
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -350,26 +356,129 @@ class RvzWiaDecoder(private val source: SeekableByteSource) {
 
     /**
      * Streams the entire reconstructed 1:1 disc image from offset 0..isoFileSize sequentially.
+     * Independent 2-MiB Wii partition clusters are decoded & encrypted in parallel on Dispatchers.Default
+     * while strictly emitting chunks in sequential disc offset order.
      */
     suspend fun streamDiscAsIso(
         meta: ArchiveMetadata,
         onChunk: suspend (discOffset: Long, bytes: ByteArray, length: Int) -> Unit,
-    ) {
+    ) = coroutineScope {
         val session = openSession(meta)
         val totalIsoSize = meta.fileHeader.isoFileSize
-        val streamBufSize = 0x80000 // 512 KiB buffer balances speed & frequent progress updates
-        val buf = ByteArray(streamBufSize)
+        val streamBufSize = 0x80000 // 512 KiB buffer for raw/unencrypted regions
+        val rawBuf = ByteArray(streamBufSize)
+        val workerScratch = ThreadLocal.withInitial { EncryptScratch() }
+
         var offset = 0L
         while (offset < totalIsoSize) {
-            val outLen = minOf(streamBufSize.toLong(), totalIsoSize - offset).toInt()
-            session.readRangeInto(offset, buf, 0, outLen)
-            onChunk(offset, buf, outLen)
-            offset += outLen
+            coroutineContext.ensureActive()
+            val nextPart = session.nextPartitionAtOrAfter(offset)
+            if (nextPart == null || offset < nextPart.startOffset) {
+                val gapEnd = minOf(totalIsoSize, nextPart?.startOffset ?: totalIsoSize)
+                while (offset < gapEnd) {
+                    coroutineContext.ensureActive()
+                    val outLen = minOf(streamBufSize.toLong(), gapEnd - offset).toInt()
+                    session.readRangeInto(offset, rawBuf, 0, outLen)
+                    onChunk(offset, rawBuf, outLen)
+                    offset += outLen
+                }
+            } else {
+                val partEnd = minOf(totalIsoSize, nextPart.endOffset)
+                val firstCluster = (offset - nextPart.startOffset) / CLUSTER_BYTES
+                val totalPartClusters = (nextPart.region.nSectors + SECTORS_PER_CLUSTER - 1) / SECTORS_PER_CLUSTER
+                val lastCluster = ((partEnd - 1 - nextPart.startOffset) / CLUSTER_BYTES).coerceAtMost(totalPartClusters - 1)
+
+                val prefetchWindow = PREFETCH_CLUSTER_COUNT
+                val queue = ArrayDeque<Pair<Long, Deferred<ByteArray>>>(prefetchWindow)
+                val sharedLargeGroups = if (session.sectorsPerGroup > SECTORS_PER_CLUSTER) {
+                    HashMap<Int, Deferred<DecodedPartGroup>>(prefetchWindow)
+                } else null
+
+                var nextToSchedule = firstCluster
+                var nextToEmit = firstCluster
+
+                try {
+                    while (nextToEmit <= lastCluster) {
+                        coroutineContext.ensureActive()
+                        while (nextToSchedule <= lastCluster && queue.size < prefetchWindow) {
+                            val cIdx = nextToSchedule++
+                            val cSectors = minOf(
+                                SECTORS_PER_CLUSTER.toLong(),
+                                nextPart.region.nSectors - cIdx * SECTORS_PER_CLUSTER,
+                            ).toInt()
+
+                            val preloadedGroupDeferred: Deferred<DecodedPartGroup>? =
+                                if (sharedLargeGroups != null) {
+                                    val clusterStartSectorInRegion = cIdx * SECTORS_PER_CLUSTER
+                                    val gInRegion = (clusterStartSectorInRegion / session.sectorsPerGroup).toInt()
+                                    val groupIdx = nextPart.region.groupIndex + gInRegion
+                                    sharedLargeGroups.getOrPut(groupIdx) {
+                                        val groupFirstSector = gInRegion.toLong() * session.sectorsPerGroup
+                                        val groupSectorCount = minOf(
+                                            session.sectorsPerGroup.toLong(),
+                                            nextPart.region.nSectors - groupFirstSector,
+                                        ).toInt()
+                                        val numExceptLists =
+                                            ((groupSectorCount + SECTORS_PER_CLUSTER - 1) / SECTORS_PER_CLUSTER).coerceAtLeast(1)
+                                        async(Dispatchers.Default) {
+                                            session.decodePartitionGroup(
+                                                groupIdx = groupIdx,
+                                                sectorsInGroup = groupSectorCount,
+                                                numExceptLists = numExceptLists,
+                                            )
+                                        }
+                                    }
+                                } else null
+
+                            val clusterDeferred = async(Dispatchers.Default) {
+                                val predecoded = preloadedGroupDeferred?.await()
+                                val scratch = workerScratch.get()!!
+                                session.buildEncryptedClusterConcurrent(
+                                    part = nextPart,
+                                    clusterIdx = cIdx,
+                                    clusterSectors = cSectors,
+                                    predecodedLargeGroup = predecoded,
+                                    scratch = scratch,
+                                )
+                            }
+                            queue.addLast(cIdx to clusterDeferred)
+                        }
+
+                        val (emittedIdx, deferredBytes) = queue.removeFirst()
+                        val clusterBytes = deferredBytes.await()
+                        val cDiscStart = nextPart.startOffset + emittedIdx * CLUSTER_BYTES
+                        val srcStart = (offset - cDiscStart).toInt().coerceAtLeast(0)
+                        val emitLen = minOf(
+                            (clusterBytes.size - srcStart).toLong(),
+                            partEnd - offset,
+                        ).toInt()
+                        if (emitLen > 0) {
+                            if (srcStart == 0) {
+                                onChunk(offset, clusterBytes, emitLen)
+                            } else {
+                                onChunk(offset, clusterBytes.copyOfRange(srcStart, srcStart + emitLen), emitLen)
+                            }
+                            offset += emitLen
+                        }
+
+                        if (sharedLargeGroups != null) {
+                            val curGroup = nextPart.region.groupIndex +
+                                ((emittedIdx * SECTORS_PER_CLUSTER) / session.sectorsPerGroup).toInt()
+                            sharedLargeGroups.keys.removeAll { it < curGroup - 1 }
+                        }
+                        nextToEmit++
+                    }
+                } catch (t: Throwable) {
+                    queue.forEach { it.second.cancel() }
+                    sharedLargeGroups?.values?.forEach { it.cancel() }
+                    throw t
+                }
+            }
         }
     }
 
     /**
-     * Reads an arbitrary range from the reconstructed 1:1 disc (used for WBFS conversion & inspection).
+     * Reads an arbitrary range from the reconstructed 1:1 disc (used for random access & inspection).
      */
     fun readDiscBlock(
         meta: ArchiveMetadata,
@@ -382,9 +491,19 @@ class RvzWiaDecoder(private val source: SeekableByteSource) {
         return out
     }
 
+    internal class EncryptScratch {
+        val sha1: MessageDigest = MessageDigest.getInstance("SHA-1")
+        val aesCipher: Cipher = Cipher.getInstance("AES/CBC/NoPadding")
+        val zeroIv = IvParameterSpec(ByteArray(16))
+        val h1Table = ByteArray(8 * 20)
+        val h2Table = ByteArray(8 * 20)
+        val encHashBuf = ByteArray(HASH_SIZE)
+        val encDataBuf = ByteArray(PAYLOAD_SIZE)
+    }
+
     inner class DecoderSession(private val meta: ArchiveMetadata) {
-        private val chunkSize = meta.discHeader.chunkSize
-        private val sectorsPerGroup = chunkSize / SECTOR_SIZE
+        internal val chunkSize = meta.discHeader.chunkSize
+        internal val sectorsPerGroup = chunkSize / SECTOR_SIZE
 
         private val rawRegions = meta.rawDataEntries
             .filter { it.rawDataSize > 0L && it.nGroups > 0 }
@@ -409,8 +528,10 @@ class RvzWiaDecoder(private val source: SeekableByteSource) {
         private var cachedClusterIdx = -1L
         private var cachedClusterBytes: ByteArray = ByteArray(0)
 
-        private val sha1 = MessageDigest.getInstance("SHA-1")
-        private val aesCipher = Cipher.getInstance("AES/CBC/NoPadding")
+        private val sessionScratch = EncryptScratch()
+
+        internal fun nextPartitionAtOrAfter(offset: Long): PartitionRegion? =
+            partRegions.firstOrNull { it.endOffset > offset }
 
         fun readRangeInto(discOffset: Long, outBuf: ByteArray, outOffset: Int, length: Int) {
             if (length <= 0) return
@@ -538,80 +659,12 @@ class RvzWiaDecoder(private val source: SeekableByteSource) {
                 return cachedClusterBytes
             }
 
-            val clusterPayloads = ByteArray(clusterSectors * PAYLOAD_SIZE)
-            val clusterExceptions = mutableListOf<ExceptionEntry>()
-            val clusterStartSectorInRegion = clusterIdx * SECTORS_PER_CLUSTER
-
-            if (sectorsPerGroup >= SECTORS_PER_CLUSTER) {
-                // Chunk size >= 2 MiB: a single group covers 1 or more full 64-sector clusters
-                val gInRegion = (clusterStartSectorInRegion / sectorsPerGroup).toInt()
-                val groupIdx = part.region.groupIndex + gInRegion
-                val groupFirstSector = gInRegion.toLong() * sectorsPerGroup
-                val groupSectorCount = minOf(sectorsPerGroup.toLong(), part.region.nSectors - groupFirstSector).toInt()
-                val decodedGroup = decodePartitionGroup(
-                    groupIdx = groupIdx,
-                    sectorsInGroup = groupSectorCount,
-                    numExceptLists = chunkSize / CLUSTER_BYTES,
-                )
-
-                val clusterOffsetInGroup = (clusterStartSectorInRegion - groupFirstSector).toInt()
-                val subClusterIdx = clusterOffsetInGroup / SECTORS_PER_CLUSTER
-                if (subClusterIdx < decodedGroup.exceptLists.size) {
-                    clusterExceptions.addAll(decodedGroup.exceptLists[subClusterIdx])
-                }
-
-                val srcPayloadOff = clusterOffsetInGroup * PAYLOAD_SIZE
-                val copyPayloadBytes = (clusterSectors * PAYLOAD_SIZE)
-                    .coerceAtMost(decodedGroup.payload.size - srcPayloadOff)
-                if (copyPayloadBytes > 0) {
-                    System.arraycopy(decodedGroup.payload, srcPayloadOff, clusterPayloads, 0, copyPayloadBytes)
-                }
-            } else {
-                // Chunk size < 2 MiB (e.g. 128 KiB RVZ): merge up to (64 / sectorsPerGroup) groups for full H1/H2 reconstruction
-                var sectorOffsetInCluster = 0
-                while (sectorOffsetInCluster < clusterSectors) {
-                    val sectorInRegion = clusterStartSectorInRegion + sectorOffsetInCluster
-                    val gInRegion = (sectorInRegion / sectorsPerGroup).toInt()
-                    val groupIdx = part.region.groupIndex + gInRegion
-                    val groupFirstSector = gInRegion.toLong() * sectorsPerGroup
-                    val groupSectorCount = minOf(sectorsPerGroup.toLong(), part.region.nSectors - groupFirstSector).toInt()
-
-                    val decodedGroup = decodePartitionGroup(
-                        groupIdx = groupIdx,
-                        sectorsInGroup = groupSectorCount,
-                        numExceptLists = 1,
-                    )
-
-                    val hashBaseOffset = sectorOffsetInCluster * HASH_SIZE
-                    decodedGroup.exceptLists.firstOrNull()?.forEach { ex ->
-                        clusterExceptions.add(
-                            ExceptionEntry(
-                                offset = ex.offset + hashBaseOffset,
-                                hash = ex.hash,
-                            )
-                        )
-                    }
-
-                    val copySectors = minOf(groupSectorCount, clusterSectors - sectorOffsetInCluster)
-                    val copyPayloadBytes = (copySectors * PAYLOAD_SIZE).coerceAtMost(decodedGroup.payload.size)
-                    if (copyPayloadBytes > 0) {
-                        System.arraycopy(
-                            decodedGroup.payload,
-                            0,
-                            clusterPayloads,
-                            sectorOffsetInCluster * PAYLOAD_SIZE,
-                            copyPayloadBytes,
-                        )
-                    }
-                    sectorOffsetInCluster += copySectors
-                }
-            }
-
-            val encrypted = encryptWiiCluster(
-                decryptedPayloads = clusterPayloads,
-                nSectors = clusterSectors,
-                partKey = part.key,
-                exceptions = clusterExceptions,
+            val encrypted = buildEncryptedClusterConcurrent(
+                part = part,
+                clusterIdx = clusterIdx,
+                clusterSectors = clusterSectors,
+                predecodedLargeGroup = null,
+                scratch = sessionScratch,
             )
 
             cachedPartRegionId = part.id
@@ -620,7 +673,99 @@ class RvzWiaDecoder(private val source: SeekableByteSource) {
             return encrypted
         }
 
-        private fun decodePartitionGroup(
+        internal fun buildEncryptedClusterConcurrent(
+            part: PartitionRegion,
+            clusterIdx: Long,
+            clusterSectors: Int,
+            predecodedLargeGroup: DecodedPartGroup?,
+            scratch: EncryptScratch,
+        ): ByteArray {
+            val clusterStartSectorInRegion = clusterIdx * SECTORS_PER_CLUSTER
+
+            if (sectorsPerGroup >= SECTORS_PER_CLUSTER) {
+                // Chunk size >= 2 MiB: a single group covers 1 or more full 64-sector clusters
+                val gInRegion = (clusterStartSectorInRegion / sectorsPerGroup).toInt()
+                val groupIdx = part.region.groupIndex + gInRegion
+                val groupFirstSector = gInRegion.toLong() * sectorsPerGroup
+                val groupSectorCount = minOf(sectorsPerGroup.toLong(), part.region.nSectors - groupFirstSector).toInt()
+                val numExceptLists = ((groupSectorCount + SECTORS_PER_CLUSTER - 1) / SECTORS_PER_CLUSTER).coerceAtLeast(1)
+                val decodedGroup = predecodedLargeGroup ?: decodePartitionGroup(
+                    groupIdx = groupIdx,
+                    sectorsInGroup = groupSectorCount,
+                    numExceptLists = numExceptLists,
+                )
+
+                val clusterOffsetInGroup = (clusterStartSectorInRegion - groupFirstSector).toInt()
+                val subClusterIdx = clusterOffsetInGroup / SECTORS_PER_CLUSTER
+                val exceptions = if (subClusterIdx < decodedGroup.exceptLists.size) {
+                    decodedGroup.exceptLists[subClusterIdx]
+                } else {
+                    emptyList()
+                }
+
+                val srcPayloadOff = clusterOffsetInGroup * PAYLOAD_SIZE
+                return encryptWiiCluster(
+                    decryptedPayloads = decodedGroup.payload,
+                    payloadOffset = srcPayloadOff,
+                    nSectors = clusterSectors,
+                    partKey = part.key,
+                    exceptions = exceptions,
+                    scratch = scratch,
+                )
+            }
+
+            // Chunk size < 2 MiB (e.g. 128 KiB RVZ): merge up to (64 / sectorsPerGroup) groups for full H1/H2 reconstruction
+            val clusterPayloads = ByteArray(clusterSectors * PAYLOAD_SIZE)
+            val clusterExceptions = mutableListOf<ExceptionEntry>()
+            var sectorOffsetInCluster = 0
+            while (sectorOffsetInCluster < clusterSectors) {
+                val sectorInRegion = clusterStartSectorInRegion + sectorOffsetInCluster
+                val gInRegion = (sectorInRegion / sectorsPerGroup).toInt()
+                val groupIdx = part.region.groupIndex + gInRegion
+                val groupFirstSector = gInRegion.toLong() * sectorsPerGroup
+                val groupSectorCount = minOf(sectorsPerGroup.toLong(), part.region.nSectors - groupFirstSector).toInt()
+
+                val decodedGroup = decodePartitionGroup(
+                    groupIdx = groupIdx,
+                    sectorsInGroup = groupSectorCount,
+                    numExceptLists = 1,
+                )
+
+                val hashBaseOffset = sectorOffsetInCluster * HASH_SIZE
+                decodedGroup.exceptLists.firstOrNull()?.forEach { ex ->
+                    clusterExceptions.add(
+                        ExceptionEntry(
+                            offset = ex.offset + hashBaseOffset,
+                            hash = ex.hash,
+                        )
+                    )
+                }
+
+                val copySectors = minOf(groupSectorCount, clusterSectors - sectorOffsetInCluster)
+                val copyPayloadBytes = (copySectors * PAYLOAD_SIZE).coerceAtMost(decodedGroup.payload.size)
+                if (copyPayloadBytes > 0) {
+                    System.arraycopy(
+                        decodedGroup.payload,
+                        0,
+                        clusterPayloads,
+                        sectorOffsetInCluster * PAYLOAD_SIZE,
+                        copyPayloadBytes,
+                    )
+                }
+                sectorOffsetInCluster += copySectors
+            }
+
+            return encryptWiiCluster(
+                decryptedPayloads = clusterPayloads,
+                payloadOffset = 0,
+                nSectors = clusterSectors,
+                partKey = part.key,
+                exceptions = clusterExceptions,
+                scratch = scratch,
+            )
+        }
+
+        internal fun decodePartitionGroup(
             groupIdx: Int,
             sectorsInGroup: Int,
             numExceptLists: Int,
@@ -720,47 +865,56 @@ class RvzWiaDecoder(private val source: SeekableByteSource) {
 
         /**
          * Reconstructs Wii sector H0/H1/H2 SHA-1 hashes across the full cluster, applies
-         * exception hash overrides, and encrypts each 0x8000-byte sector with AES-128-CBC.
+         * exception hash overrides, and encrypts each 0x8000-byte sector with AES-128-CBC
+         * using reusable scratch buffers to minimize heap allocations.
          */
         private fun encryptWiiCluster(
             decryptedPayloads: ByteArray,
+            payloadOffset: Int,
             nSectors: Int,
             partKey: ByteArray,
             exceptions: List<ExceptionEntry>,
+            scratch: EncryptScratch,
         ): ByteArray {
             val out = ByteArray(nSectors * SECTOR_SIZE)
             val keySpec = SecretKeySpec(partKey, "AES")
-            val zeroIv = IvParameterSpec(ByteArray(16))
+            val sha1 = scratch.sha1
+            val aesCipher = scratch.aesCipher
+            val zeroIv = scratch.zeroIv
+            val h1Table = scratch.h1Table
+            val h2Table = scratch.h2Table
+            val encHashBuf = scratch.encHashBuf
+            val encDataBuf = scratch.encDataBuf
 
             // 1. Copy 0x7C00 payloads & compute H0 (31 x 20-byte hashes per sector)
             for (s in 0 until nSectors) {
                 val sOutBase = s * SECTOR_SIZE
-                val sPayBase = s * PAYLOAD_SIZE
-                val copyLen = minOf(PAYLOAD_SIZE, decryptedPayloads.size - sPayBase)
+                val sPayBase = payloadOffset + s * PAYLOAD_SIZE
+                val avail = (decryptedPayloads.size - sPayBase).coerceAtLeast(0)
+                val copyLen = minOf(PAYLOAD_SIZE, avail)
                 if (copyLen > 0) {
                     System.arraycopy(decryptedPayloads, sPayBase, out, sOutBase + HASH_SIZE, copyLen)
                 }
                 for (h in 0 until 31) {
                     sha1.reset()
                     sha1.update(out, sOutBase + HASH_SIZE + h * 0x400, 0x400)
-                    val digest = sha1.digest()
-                    System.arraycopy(digest, 0, out, sOutBase + h * 20, 20)
+                    sha1.digest(out, sOutBase + h * 20, 20)
                 }
             }
 
             // 2. Compute H1 (8 sectors per subgroup) and H2 (up to 8 subgroups per cluster)
-            val h2Table = ByteArray(8 * 20)
+            Arrays.fill(h2Table, 0.toByte())
             for (sub in 0 until 8) {
                 val subStart = sub * 8
                 if (subStart >= nSectors) break
                 val subEnd = minOf(subStart + 8, nSectors)
-                val h1Table = ByteArray(8 * 20)
+                Arrays.fill(h1Table, 0.toByte())
 
                 for (idx in 0 until (subEnd - subStart)) {
                     val sBase = (subStart + idx) * SECTOR_SIZE
                     sha1.reset()
                     sha1.update(out, sBase, 0x26C)
-                    System.arraycopy(sha1.digest(), 0, h1Table, idx * 20, 20)
+                    sha1.digest(h1Table, idx * 20, 20)
                 }
 
                 for (idx in 0 until (subEnd - subStart)) {
@@ -770,7 +924,7 @@ class RvzWiaDecoder(private val source: SeekableByteSource) {
 
                 sha1.reset()
                 sha1.update(h1Table)
-                System.arraycopy(sha1.digest(), 0, h2Table, sub * 20, 20)
+                sha1.digest(h2Table, sub * 20, 20)
             }
 
             for (s in 0 until nSectors) {
@@ -791,20 +945,20 @@ class RvzWiaDecoder(private val source: SeekableByteSource) {
             for (s in 0 until nSectors) {
                 val sBase = s * SECTOR_SIZE
                 aesCipher.init(Cipher.ENCRYPT_MODE, keySpec, zeroIv)
-                val encHash = aesCipher.doFinal(out, sBase, HASH_SIZE)
-                System.arraycopy(encHash, 0, out, sBase, HASH_SIZE)
+                aesCipher.doFinal(out, sBase, HASH_SIZE, encHashBuf, 0)
+                System.arraycopy(encHashBuf, 0, out, sBase, HASH_SIZE)
 
-                val dataIv = IvParameterSpec(encHash.copyOfRange(0x3D0, 0x3E0))
+                val dataIv = IvParameterSpec(out, sBase + 0x3D0, 16)
                 aesCipher.init(Cipher.ENCRYPT_MODE, keySpec, dataIv)
-                val encData = aesCipher.doFinal(out, sBase + HASH_SIZE, PAYLOAD_SIZE)
-                System.arraycopy(encData, 0, out, sBase + HASH_SIZE, PAYLOAD_SIZE)
+                aesCipher.doFinal(out, sBase + HASH_SIZE, PAYLOAD_SIZE, encDataBuf, 0)
+                System.arraycopy(encDataBuf, 0, out, sBase + HASH_SIZE, PAYLOAD_SIZE)
             }
 
             return out
         }
     }
 
-    private data class PartitionRegion(
+    internal data class PartitionRegion(
         val id: Int,
         val key: ByteArray,
         val region: PartDataRegion,
@@ -818,7 +972,7 @@ class RvzWiaDecoder(private val source: SeekableByteSource) {
         val nextOffset: Int,
     )
 
-    private data class DecodedPartGroup(
+    internal data class DecodedPartGroup(
         val exceptLists: List<List<ExceptionEntry>>,
         val payload: ByteArray,
     )
@@ -879,7 +1033,7 @@ class RvzWiaDecoder(private val source: SeekableByteSource) {
             outPos += blockSize
         }
 
-        return if (outPos == expectedOutSize && !buf.hasRemaining()) out else null
+        return if (outPos == expectedOutSize) out else null
     }
 
     private fun unpackRvzWholeStream(
@@ -988,6 +1142,7 @@ class RvzWiaDecoder(private val source: SeekableByteSource) {
         const val PAYLOAD_SIZE = 0x7C00
         const val SECTORS_PER_CLUSTER = 64
         const val CLUSTER_BYTES = SECTORS_PER_CLUSTER * SECTOR_SIZE // 0x200000 = 2 MiB
+        private const val PREFETCH_CLUSTER_COUNT = 4
         private const val MAX_EXCEPTIONS_PER_LIST = 65535
         private const val MAX_RVZ_UNPACK_OUTPUT = 64 * 1024 * 1024 // 64 MiB safety cap
     }

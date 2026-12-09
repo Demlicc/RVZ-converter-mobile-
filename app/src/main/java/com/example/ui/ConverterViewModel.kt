@@ -1,8 +1,10 @@
 package com.example.ui
 
 import android.app.Application
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.PowerManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.OutputFolderPreferences
@@ -81,6 +83,7 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
     private val worker: DiscConverterEngine = DiscConversionWorker()
     private val logIdCounter = AtomicLong(1L)
     private var conversionJob: Job? = null
+    private var conversionWakeLock: PowerManager.WakeLock? = null
 
     private val _uiState = MutableStateFlow(ConverterUiState())
     val uiState: StateFlow<ConverterUiState> = _uiState.asStateFlow()
@@ -440,10 +443,12 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
             )
         }
 
+        acquireConversionWakeLock()
         conversionJob = viewModelScope.launch {
-            worker.convertBatch(context, targets, options).collect { event ->
-                when (event) {
-                    is WorkerEvent.ItemStatusUpdated -> {
+            try {
+                worker.convertBatch(context, targets, options).collect { event ->
+                    when (event) {
+                        is WorkerEvent.ItemStatusUpdated -> {
                         _uiState.update { s ->
                             s.copy(
                                 discs = s.discs.map { item ->
@@ -523,12 +528,16 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
                     }
                 }
             }
+            } finally {
+                releaseConversionWakeLock()
+            }
         }
     }
 
     fun cancelConversion() {
         conversionJob?.cancel()
         conversionJob = null
+        releaseConversionWakeLock()
         _uiState.update { s ->
             val cancelLog = ConversionLogEntry(
                 id = logIdCounter.getAndIncrement(),
@@ -555,5 +564,38 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
                 statusBarMessage = "Konvertierung abgebrochen",
             )
         }
+    }
+
+    private fun acquireConversionWakeLock() {
+        runCatching {
+            val powerManager = getApplication<Application>().getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            val wakeLock = conversionWakeLock ?: powerManager.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK,
+                "RVZConverter:DiscConversionWakeLock",
+            ).apply {
+                setReferenceCounted(false)
+                conversionWakeLock = this
+            }
+            if (!wakeLock.isHeld) {
+                wakeLock.acquire(4L * 60L * 60L * 1000L)
+            }
+        }
+    }
+
+    private fun releaseConversionWakeLock() {
+        runCatching {
+            conversionWakeLock?.let { wakeLock ->
+                if (wakeLock.isHeld) {
+                    wakeLock.release()
+                }
+            }
+        }
+    }
+
+    override fun onCleared() {
+        conversionJob?.cancel()
+        conversionJob = null
+        releaseConversionWakeLock()
+        super.onCleared()
     }
 }

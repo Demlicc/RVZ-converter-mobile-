@@ -267,7 +267,6 @@ fun RvzConverterScreen(
                 discCount = uiState.discs.size,
                 totalBytes = uiState.totalSourceBytes,
                 targetFormat = uiState.options.targetFormat,
-                targetFolderLabel = uiState.options.targetFolderLabel,
                 statusMessage = uiState.statusBarMessage,
                 isRunning = uiState.jobState.isRunning,
                 onOpenLicense = { viewModel.openLicenseDialog() },

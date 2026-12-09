@@ -1138,7 +1138,6 @@ fun DolphinBottomStatusBar(
     discCount: Int,
     totalBytes: Long,
     targetFormat: TargetFormat,
-    targetFolderLabel: String,
     statusMessage: String,
     isRunning: Boolean,
     onOpenLicense: () -> Unit,

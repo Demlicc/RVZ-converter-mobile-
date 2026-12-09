@@ -3,6 +3,8 @@ package com.example.worker
 import android.content.Context
 import android.net.Uri
 import android.provider.DocumentsContract
+import android.system.ErrnoException
+import android.system.OsConstants
 import com.example.data.OutputFolderPreferences
 import com.example.model.ConversionOptions
 import com.example.model.DiscConversionStatus
@@ -20,7 +22,9 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import java.io.BufferedOutputStream
+import java.io.Closeable
 import java.io.File
+import java.io.IOException
 import java.io.OutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -121,6 +125,7 @@ class DiscConversionWorker : DiscConverterEngine {
     private enum class SourceContainerFormat {
         RVZ_OR_WIA,
         WII_ISO,
+        GAMECUBE_ISO,
         UNKNOWN,
     }
 
@@ -138,6 +143,14 @@ class DiscConversionWorker : DiscConverterEngine {
             head[0x1B] == 0xA3.toByte()
         ) {
             return SourceContainerFormat.WII_ISO
+        }
+        if (head.size >= 0x20 &&
+            head[0x1C] == 0xC2.toByte() &&
+            head[0x1D] == 0x33.toByte() &&
+            head[0x1E] == 0x9F.toByte() &&
+            head[0x1F] == 0x3D.toByte()
+        ) {
+            return SourceContainerFormat.GAMECUBE_ISO
         }
         return SourceContainerFormat.UNKNOWN
     }
@@ -175,7 +188,8 @@ class DiscConversionWorker : DiscConverterEngine {
                         )
                     }
 
-                    SourceContainerFormat.WII_ISO -> {
+                    SourceContainerFormat.WII_ISO,
+                    SourceContainerFormat.GAMECUBE_ISO -> {
                         convertRawIso(
                             context = context,
                             source = source,
@@ -189,21 +203,41 @@ class DiscConversionWorker : DiscConverterEngine {
                     }
 
                     SourceContainerFormat.UNKNOWN -> {
-                        error("Unbekanntes Disc-Image-Format (erwartet RVZ, WIA oder Wii-ISO).")
+                        error("Unbekanntes Disc-Image-Format (erwartet RVZ, WIA, Wii-ISO oder GameCube-ISO).")
                     }
                 }
             }
             true
         } catch (e: CancellationException) {
             emit(WorkerEvent.ItemStatusUpdated(item.id, DiscConversionStatus.CANCELLED, 0f))
-            emitLog(LogLevel.WARNING, "${item.fileName}: Vorgang durch Benutzer abgebrochen.", emit)
+            emitLog(LogLevel.WARNING, "${item.fileName}: Vorgang durch Benutzer abgebrochen (halbfertige Ausgabedatei bereinigt).", emit)
             throw e
         } catch (e: Exception) {
-            val detail = e.message?.takeIf { it.isNotBlank() } ?: e::class.java.simpleName
+            val detail = formatFriendlyErrorMessage(e)
             emit(WorkerEvent.ItemStatusUpdated(item.id, DiscConversionStatus.FAILED, 0f, detail))
             emitLog(LogLevel.ERROR, "${item.fileName}: Konvertierungsfehler ($detail)", emit)
             false
         }
+    }
+
+    private fun formatFriendlyErrorMessage(error: Throwable): String {
+        var current: Throwable? = error
+        while (current != null) {
+            if (current is ErrnoException && current.errno == OsConstants.EFBIG) {
+                return "FAT32 4-GB-Limit erreicht (EFBIG): Die ISO-Datei ist größer als 4 GB. Bitte internen Gerätespeicher oder ein exFAT-Laufwerk als Zielordner verwenden."
+            }
+            val msgLower = current.message?.lowercase(Locale.US).orEmpty()
+            if (current is IOException && (
+                    msgLower.contains("efbig") ||
+                        msgLower.contains("file too large") ||
+                        msgLower.contains("exceeds maximum file size")
+                    )
+            ) {
+                return "FAT32 4-GB-Limit erreicht: Die Zielpartition unterstützt keine Dateien über 4 GB. Bitte internen Speicher oder exFAT nutzen."
+            }
+            current = current.cause
+        }
+        return error.message?.takeIf { it.isNotBlank() } ?: error::class.java.simpleName
     }
 
     private suspend fun convertRvzOrWiaToIso(
@@ -235,7 +269,8 @@ class DiscConversionWorker : DiscConverterEngine {
         var writtenBytes = 0L
         val outName = "${primaryName.substringBeforeLast('.')}.iso"
 
-        openOutputStream(context, options, outName).use { out ->
+        openOutputTarget(context, options, outName).use { target ->
+            val out = target.stream
             decoder.streamDiscAsIso(meta) { _, bytes, len ->
                 coroutineContext.ensureActive()
                 out.write(bytes, 0, len)
@@ -253,6 +288,7 @@ class DiscConversionWorker : DiscConverterEngine {
                 )
             }
             out.flush()
+            target.committed = true
         }
 
         val crcSuffix = if (options.verifyIntegrity) " · CRC32 ${crc32.value.toString(16).uppercase(Locale.US)}" else ""
@@ -278,7 +314,8 @@ class DiscConversionWorker : DiscConverterEngine {
         val buf = ByteArray(256 * 1024)
         var pos = 0L
 
-        openOutputStream(context, options, outName).use { out ->
+        openOutputTarget(context, options, outName).use { target ->
+            val out = target.stream
             while (pos < isoSize) {
                 coroutineContext.ensureActive()
                 val read = source.readAt(pos, buf, 0, buf.size)
@@ -298,6 +335,7 @@ class DiscConversionWorker : DiscConverterEngine {
                 )
             }
             out.flush()
+            target.committed = true
         }
 
         val crcSuffix = if (options.verifyIntegrity) " · CRC32 ${crc32.value.toString(16).uppercase(Locale.US)}" else ""
@@ -347,13 +385,35 @@ class DiscConversionWorker : DiscConverterEngine {
         )
     }
 
-    private fun openOutputStream(
+    private class OpenedOutputTarget(
+        val stream: OutputStream,
+        private val cleanupPartial: () -> Unit,
+    ) : Closeable {
+        var committed: Boolean = false
+
+        override fun close() {
+            var closeError: Throwable? = null
+            try {
+                stream.close()
+            } catch (t: Throwable) {
+                closeError = t
+                throw t
+            } finally {
+                if (!committed || closeError != null) {
+                    runCatching { cleanupPartial() }
+                }
+            }
+        }
+    }
+
+    private fun openOutputTarget(
         context: Context,
         options: ConversionOptions,
         fileName: String,
-    ): OutputStream {
+    ): OpenedOutputTarget {
         val targetFolderUri = options.targetFolderUri
         if (targetFolderUri != null) {
+            val resolver = context.contentResolver
             val parentDocUri = if (options.useAppSubfolder) {
                 OutputFolderPreferences.ensureAppSubfolderDocumentUri(
                     context = context,
@@ -364,22 +424,87 @@ class DiscConversionWorker : DiscConverterEngine {
                 val docId = DocumentsContract.getTreeDocumentId(targetFolderUri)
                 DocumentsContract.buildDocumentUriUsingTree(targetFolderUri, docId)
             }
+
+            deleteExistingDocumentIfPresent(
+                context = context,
+                treeUri = targetFolderUri,
+                parentDocUri = parentDocUri,
+                fileName = fileName,
+            )
+
             val createdUri = DocumentsContract.createDocument(
-                context.contentResolver,
+                resolver,
                 parentDocUri,
                 "application/octet-stream",
                 fileName,
             ) ?: error("Zieldatei '$fileName' konnte im Zielordner nicht erstellt werden.")
-            val rawOut = context.contentResolver.openOutputStream(createdUri)
-                ?: error("OutputStream für '$fileName' nicht verfügbar.")
-            return BufferedOutputStream(rawOut, 256 * 1024)
+
+            val rawOut = try {
+                resolver.openOutputStream(createdUri, "wt")
+                    ?: resolver.openOutputStream(createdUri)
+                    ?: error("OutputStream für '$fileName' nicht verfügbar.")
+            } catch (e: Exception) {
+                runCatching { DocumentsContract.deleteDocument(resolver, createdUri) }
+                throw e
+            }
+
+            return OpenedOutputTarget(
+                stream = BufferedOutputStream(rawOut, 256 * 1024),
+                cleanupPartial = {
+                    runCatching { DocumentsContract.deleteDocument(resolver, createdUri) }
+                },
+            )
         }
 
         val dirName = if (options.useAppSubfolder) options.appSubfolderName else "exports"
         val exportDir = File(context.getExternalFilesDir(null) ?: context.filesDir, dirName)
         if (!exportDir.exists()) exportDir.mkdirs()
         val outFile = File(exportDir, fileName)
-        return BufferedOutputStream(outFile.outputStream(), 256 * 1024)
+        if (outFile.exists()) {
+            outFile.delete()
+        }
+        return OpenedOutputTarget(
+            stream = BufferedOutputStream(outFile.outputStream(), 256 * 1024),
+            cleanupPartial = {
+                if (outFile.exists()) {
+                    outFile.delete()
+                }
+            },
+        )
+    }
+
+    private fun deleteExistingDocumentIfPresent(
+        context: Context,
+        treeUri: Uri,
+        parentDocUri: Uri,
+        fileName: String,
+    ) {
+        val resolver = context.contentResolver
+        val parentDocId = runCatching { DocumentsContract.getDocumentId(parentDocUri) }.getOrNull() ?: return
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+        )
+        runCatching {
+            resolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                val idCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                val nameCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                val mimeCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                while (cursor.moveToNext()) {
+                    val mime = cursor.getString(mimeCol) ?: ""
+                    val name = cursor.getString(nameCol) ?: ""
+                    if (mime != DocumentsContract.Document.MIME_TYPE_DIR &&
+                        name.equals(fileName, ignoreCase = true)
+                    ) {
+                        val existingId = cursor.getString(idCol)
+                        val existingUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, existingId)
+                        runCatching { DocumentsContract.deleteDocument(resolver, existingUri) }
+                    }
+                }
+            }
+        }
     }
 
     private suspend fun processPreviewSimulation(
