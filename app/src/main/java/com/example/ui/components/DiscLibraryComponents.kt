@@ -1008,6 +1008,8 @@ private fun SizeBadge(sizeText: String) {
 
 @Composable
 fun EmptyDiscLibraryState(
+    targetFolderLabel: String,
+    onChangeTargetFolder: () -> Unit,
     onAddFiles: () -> Unit,
     onAddFolder: () -> Unit,
     onLoadPreview: () -> Unit,
@@ -1126,6 +1128,51 @@ fun EmptyDiscLibraryState(
                         text = stringResource(R.string.action_load_preview),
                         color = DolphinBluePrimary,
                     )
+                }
+
+                Surface(
+                    onClick = onChangeTargetFolder,
+                    shape = RoundedCornerShape(10.dp),
+                    color = DolphinObsidian,
+                    border = BorderStroke(1.dp, DolphinBorder),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .testTag("home_target_folder_chip"),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.FolderOpen,
+                                contentDescription = null,
+                                tint = DolphinBluePrimary,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = "Zielordner: $targetFolderLabel",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = DolphinTextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "Ändern",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = DolphinBluePrimary,
+                        )
+                    }
                 }
             }
         }

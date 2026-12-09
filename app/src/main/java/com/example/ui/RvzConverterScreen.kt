@@ -44,6 +44,7 @@ import com.example.ui.components.DolphinTopToolbar
 import com.example.ui.components.EmptyDiscLibraryState
 import com.example.ui.components.HeaderDetailsDialog
 import com.example.ui.components.LicenseInfoDialog
+import com.example.ui.components.StartupOutputFolderDialog
 import com.example.ui.theme.DolphinBluePrimary
 import com.example.ui.theme.DolphinObsidian
 import com.example.ui.theme.DolphinSurface
@@ -197,6 +198,8 @@ fun RvzConverterScreen(
             ) {
                 if (uiState.discs.isEmpty()) {
                     EmptyDiscLibraryState(
+                        targetFolderLabel = uiState.options.targetFolderLabel,
+                        onChangeTargetFolder = { pickTargetFolderLauncher.launch(null) },
                         onAddFiles = triggerAddFiles,
                         onAddFolder = triggerAddFolder,
                         onLoadPreview = { viewModel.loadPreviewCatalog() },
@@ -298,6 +301,14 @@ fun RvzConverterScreen(
     if (uiState.licenseDialogVisible) {
         LicenseInfoDialog(
             onDismiss = { viewModel.dismissLicenseDialog() },
+        )
+    }
+
+    if (uiState.startupFolderDialogVisible) {
+        StartupOutputFolderDialog(
+            permissionLost = uiState.startupFolderPermissionLost,
+            onPickTargetFolder = { pickTargetFolderLauncher.launch(null) },
+            onUseDefaultFolder = { viewModel.useDefaultOutputFolder() },
         )
     }
 }

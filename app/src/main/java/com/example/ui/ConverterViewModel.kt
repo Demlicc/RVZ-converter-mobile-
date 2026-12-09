@@ -1,9 +1,11 @@
 package com.example.ui
 
 import android.app.Application
+import android.content.Intent
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.OutputFolderPreferences
 import com.example.model.ConversionJobState
 import com.example.model.ConversionLogEntry
 import com.example.model.ConversionOptions
@@ -36,6 +38,8 @@ data class ConverterUiState(
     val jobState: ConversionJobState = ConversionJobState(),
     val inspectedDisc: WiiDiscItem? = null,
     val licenseDialogVisible: Boolean = false,
+    val startupFolderDialogVisible: Boolean = false,
+    val startupFolderPermissionLost: Boolean = false,
     val statusBarMessage: String = "Bereit · Keine Dateien in Warteschlange",
 ) {
     val filteredDiscs: List<WiiDiscItem>
@@ -75,6 +79,27 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
 
     private val _uiState = MutableStateFlow(ConverterUiState())
     val uiState: StateFlow<ConverterUiState> = _uiState.asStateFlow()
+
+    init {
+        viewModelScope.launch {
+            val saved = OutputFolderPreferences.load(getApplication())
+            _uiState.update { state ->
+                state.copy(
+                    options = state.options.copy(
+                        targetFolderUri = saved.folderUri,
+                        targetFolderLabel = saved.folderLabel,
+                    ),
+                    startupFolderDialogVisible = !saved.isSetupCompleted,
+                    startupFolderPermissionLost = saved.permissionLost,
+                    statusBarMessage = when {
+                        saved.permissionLost -> "Ordner-Berechtigung abgelaufen · Zielordner neu wählen"
+                        saved.folderUri != null -> "Bereit · Zielordner: ${saved.folderLabel}"
+                        else -> state.statusBarMessage
+                    },
+                )
+            }
+        }
+    }
 
     fun addFilesFromUris(uris: List<Uri>) {
         if (uris.isEmpty()) return
@@ -234,6 +259,12 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun setTargetFolder(treeUri: Uri) {
         val context = getApplication<Application>()
+        runCatching {
+            context.contentResolver.takePersistableUriPermission(
+                treeUri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+            )
+        }
         val label = WiiDiscHeaderParser.resolveFolderDisplayName(context, treeUri)
         _uiState.update {
             it.copy(
@@ -241,7 +272,31 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
                     targetFolderUri = treeUri,
                     targetFolderLabel = label,
                 ),
+                startupFolderDialogVisible = false,
+                startupFolderPermissionLost = false,
+                statusBarMessage = "Fester Zielordner gespeichert: $label",
             )
+        }
+        viewModelScope.launch {
+            OutputFolderPreferences.saveCustomFolder(context, treeUri, label)
+        }
+    }
+
+    fun useDefaultOutputFolder() {
+        val context = getApplication<Application>()
+        _uiState.update {
+            it.copy(
+                options = it.options.copy(
+                    targetFolderUri = null,
+                    targetFolderLabel = OutputFolderPreferences.DEFAULT_FOLDER_LABEL,
+                ),
+                startupFolderDialogVisible = false,
+                startupFolderPermissionLost = false,
+                statusBarMessage = "Zielordner gespeichert: ${OutputFolderPreferences.DEFAULT_FOLDER_LABEL}",
+            )
+        }
+        viewModelScope.launch {
+            OutputFolderPreferences.saveDefaultAppFolder(context)
         }
     }
 

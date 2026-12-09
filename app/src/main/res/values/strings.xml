@@ -34,4 +34,9 @@
     <string name="badge_preview_mode">VORSCHAU</string>
     <string name="license_badge">GPL-3.0</string>
     <string name="license_dialog_title">Lizenz &amp; Dolphin-Hinweis</string>
+    <string name="startup_folder_title">Zielordner festlegen</string>
+    <string name="startup_folder_subtitle">Dauerhafter Speicherort für konvertierte ISO-Dateien</string>
+    <string name="startup_folder_description">Wähle beim Start einen festen Ordner aus, in dem alle konvertierten .iso-Dateien gespeichert werden. Deine Auswahl wird dauerhaft gespeichert und gilt für alle zukünftigen Konvertierungen.</string>
+    <string name="startup_folder_choose_action">Festen Ordner wählen…</string>
+    <string name="startup_folder_use_default">App-Verzeichnis nutzen</string>
 </resources>
