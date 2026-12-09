@@ -20,6 +20,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.OutputStream
 import java.text.SimpleDateFormat
@@ -215,8 +216,9 @@ class DiscConversionWorker : DiscConverterEngine {
             emitLog(LogLevel.WARNING, "${item.fileName}: Vorgang durch Benutzer abgebrochen.", emit)
             throw e
         } catch (e: Exception) {
-            emit(WorkerEvent.ItemStatusUpdated(item.id, DiscConversionStatus.FAILED, 0f, e.message))
-            emitLog(LogLevel.ERROR, "${item.fileName}: Konvertierungsfehler (${e.message ?: "Unbekannt"})", emit)
+            val detail = e.message?.takeIf { it.isNotBlank() } ?: e::class.java.simpleName
+            emit(WorkerEvent.ItemStatusUpdated(item.id, DiscConversionStatus.FAILED, 0f, detail))
+            emitLog(LogLevel.ERROR, "${item.fileName}: Konvertierungsfehler ($detail)", emit)
             false
         }
     }
@@ -279,8 +281,9 @@ class DiscConversionWorker : DiscConverterEngine {
             }
 
             TargetFormat.WBFS -> {
+                val session = decoder.openSession(meta)
                 val partitions = WbfsCodec.readWiiPartitionTable { off, len ->
-                    decoder.readDiscBlock(meta, off, len)
+                    decoder.readDiscBlock(meta, off, len, session)
                 }
                 val keptBlocks = WbfsCodec.computeKeptBlockIndices(
                     isoFileSize = isoSize,
@@ -296,7 +299,7 @@ class DiscConversionWorker : DiscConverterEngine {
                     )
                 }
 
-                val discHeader256 = decoder.readDiscBlock(meta, 0L, 0x100)
+                val discHeader256 = decoder.readDiscBlock(meta, 0L, 0x100, session)
                 val sink = SafSplitOutputSink(context, options.targetFolderUri, primaryName)
                 var lastPartNotified = 0
                 val result = sink.use {
@@ -310,7 +313,7 @@ class DiscConversionWorker : DiscConverterEngine {
                             coroutineContext.ensureActive()
                             val off = blockIdx.toLong() * blockSize
                             val len = minOf(blockSize.toLong(), isoSize - off).toInt().coerceAtLeast(0)
-                            if (len == 0) ByteArray(blockSize) else decoder.readDiscBlock(meta, off, len)
+                            if (len == 0) ByteArray(blockSize) else decoder.readDiscBlock(meta, off, len, session)
                         },
                         sink = sink,
                         onProgress = { blocksDone, totalBlocks, partIdx, bytesWritten ->
@@ -540,6 +543,8 @@ class DiscConversionWorker : DiscConverterEngine {
         }
     }
 
+    private var lastProgressEmitNs = 0L
+
     private suspend fun emitProgress(
         item: WiiDiscItem,
         index: Int,
@@ -552,8 +557,15 @@ class DiscConversionWorker : DiscConverterEngine {
         emit: suspend (WorkerEvent) -> Unit,
         overrideWrittenBytesForSpeed: Long? = null,
     ) {
+        val nowNs = System.nanoTime()
+        val isTerminal = bytesDone >= bytesTotal
+        if (!isTerminal && nowNs - lastProgressEmitNs < 120_000_000L) {
+            return
+        }
+        lastProgressEmitNs = nowNs
+
         val progress = (bytesDone.toFloat() / bytesTotal.toFloat().coerceAtLeast(1f)).coerceIn(0f, 1f)
-        val elapsedSec = ((System.nanoTime() - startNs) / 1_000_000_000.0).coerceAtLeast(0.05)
+        val elapsedSec = ((nowNs - startNs) / 1_000_000_000.0).coerceAtLeast(0.05)
         val speedSourceBytes = overrideWrittenBytesForSpeed ?: bytesDone
         val speedMbSec = (speedSourceBytes / (1024.0 * 1024.0)) / elapsedSec
         val remainingUnits = (bytesTotal - bytesDone).coerceAtLeast(0L)
@@ -617,14 +629,15 @@ class DiscConversionWorker : DiscConverterEngine {
                 "application/octet-stream",
                 partFileName,
             ) ?: error("Zieldatei '$partFileName' konnte im SAF-Ordner nicht erstellt werden.")
-            return context.contentResolver.openOutputStream(createdUri)
+            val rawOut = context.contentResolver.openOutputStream(createdUri)
                 ?: error("OutputStream für '$partFileName' nicht verfügbar.")
+            return BufferedOutputStream(rawOut, 256 * 1024)
         }
 
         val exportDir = File(context.getExternalFilesDir(null) ?: context.filesDir, "exports")
         if (!exportDir.exists()) exportDir.mkdirs()
         val outFile = File(exportDir, partFileName)
-        return outFile.outputStream()
+        return BufferedOutputStream(outFile.outputStream(), 256 * 1024)
     }
 
     private suspend fun processPreviewSimulation(

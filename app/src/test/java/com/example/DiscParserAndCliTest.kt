@@ -7,6 +7,7 @@ import com.example.worker.CliCommandBuilder
 import com.example.worker.PreviewDiscCatalog
 import com.example.worker.WiiDiscHeaderParser
 import com.example.worker.codec.ByteArraySeekableSource
+import com.example.worker.codec.LaggedFibonacciGenerator
 import com.example.worker.codec.RvzWiaDecoder
 import com.example.worker.codec.WbfsCodec
 import com.github.luben.zstd.Zstd
@@ -20,6 +21,9 @@ import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.MessageDigest
+import javax.crypto.Cipher
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 class DiscParserAndCliTest {
 
@@ -96,55 +100,56 @@ class DiscParserAndCliTest {
     }
 
     @Test
-    fun `real RVZ zstd archive decodes to ISO and encodes to WBFS and back`() = runBlocking {
-        // Build a real synthetic 2 MiB disc chunk with Wii Game ID & magic
+    fun `real RVZ zstd archive with 12-byte rvz_group_t decodes to ISO and encodes to WBFS`() = runBlocking {
+        // Test real Dolphin RVZ raw_data[0] behavior: raw_data_off = 0x80, raw_data_size = 0x4FF80 (total 0x50000 bytes across 3 128-KiB groups)
         val chunkSize = 0x20000 // 128 KiB
-        val isoSize = chunkSize.toLong()
-        val discChunk = ByteArray(chunkSize) { (it % 251).toByte() }
-        "RMCP01".toByteArray().copyInto(discChunk, 0x00)
-        discChunk[0x18] = 0x5D.toByte()
-        discChunk[0x19] = 0x1C.toByte()
-        discChunk[0x1A] = 0x9E.toByte()
-        discChunk[0x1B] = 0xA3.toByte()
-        "Mario Kart Wii\u0000".toByteArray().copyInto(discChunk, 0x20)
+        val isoSize = 0x50000L // 320 KiB
+        val discData = ByteArray(isoSize.toInt()) { (it % 251).toByte() }
+        "RMCP01".toByteArray().copyInto(discData, 0x00)
+        discData[0x18] = 0x5D.toByte()
+        discData[0x19] = 0x1C.toByte()
+        discData[0x1A] = 0x9E.toByte()
+        discData[0x1B] = 0xA3.toByte()
+        "Mario Kart Wii\u0000".toByteArray().copyInto(discData, 0x20)
 
-        val compressedChunk = Zstd.compress(discChunk, 3)
+        val chunk0Comp = Zstd.compress(discData.copyOfRange(0x00000, 0x20000), 3)
+        val chunk1Comp = Zstd.compress(discData.copyOfRange(0x20000, 0x40000), 3)
+        val chunk2Comp = Zstd.compress(discData.copyOfRange(0x40000, 0x50000), 3)
 
-        // Offset layout (aligned to 4 bytes for RVZ data_off >> 2)
         val fileHeadSize = 0x48
         val discHeadSize = 0xDC
-        val groupDataOffset = (fileHeadSize + discHeadSize + 3) and 3.inv() // 0x124
+        val g0Off = (fileHeadSize + discHeadSize + 3) and 3.inv()
+        val g1Off = (g0Off + chunk0Comp.size + 3) and 3.inv()
+        val g2Off = (g1Off + chunk1Comp.size + 3) and 3.inv()
 
-        // raw_data table (1 entry = 24 bytes), compressed with zstd
+        // raw_data table (1 entry = 24 bytes): raw_data_off = 0x80, raw_data_size = 0x4FF80
         val rawDataUncomp = ByteBuffer.allocate(24).order(ByteOrder.BIG_ENDIAN).apply {
-            putLong(0L)
-            putLong(isoSize)
+            putLong(0x80L)
+            putLong(0x4FF80L)
             putInt(0)
-            putInt(1)
+            putInt(3)
         }.array()
         val rawDataComp = Zstd.compress(rawDataUncomp, 3)
 
-        // rvz_group_t (1 entry = 16 bytes), compressed with zstd
-        val groupTableUncomp = ByteBuffer.allocate(16).order(ByteOrder.BIG_ENDIAN).apply {
-            putInt(groupDataOffset ushr 2)
-            putInt(compressedChunk.size or Int.MIN_VALUE) // compressed bit set
-            putInt(0) // rvzPackedSize = 0 (direct zstd chunk)
-            putInt(0) // nExceptions = 0
+        // rvz_group_t (3 entries x 12 bytes = 36 bytes)
+        val groupTableUncomp = ByteBuffer.allocate(3 * 12).order(ByteOrder.BIG_ENDIAN).apply {
+            putInt(g0Off ushr 2); putInt(chunk0Comp.size or Int.MIN_VALUE); putInt(0)
+            putInt(g1Off ushr 2); putInt(chunk1Comp.size or Int.MIN_VALUE); putInt(0)
+            putInt(g2Off ushr 2); putInt(chunk2Comp.size or Int.MIN_VALUE); putInt(0)
         }.array()
         val groupTableComp = Zstd.compress(groupTableUncomp, 3)
 
-        val rawDataTableOffset = (groupDataOffset + compressedChunk.size + 3) and 3.inv()
+        val rawDataTableOffset = (g2Off + chunk2Comp.size + 3) and 3.inv()
         val groupTableOffset = (rawDataTableOffset + rawDataComp.size + 3) and 3.inv()
         val totalFileSize = groupTableOffset + groupTableComp.size
 
-        // Build wia_disc_t (0xDC bytes)
         val discHeadBytes = ByteArray(discHeadSize)
         ByteBuffer.wrap(discHeadBytes).order(ByteOrder.BIG_ENDIAN).apply {
             putInt(2) // Wii
             putInt(5) // Zstandard
-            putInt(3) // level
+            putInt(3)
             putInt(chunkSize)
-            put(discChunk.copyOfRange(0, 0x80))
+            put(discData.copyOfRange(0, 0x80))
             putInt(0) // n_part
             putInt(48)
             putLong(0L)
@@ -152,7 +157,7 @@ class DiscParserAndCliTest {
             putInt(1) // n_raw_data
             putLong(rawDataTableOffset.toLong())
             putInt(rawDataComp.size)
-            putInt(1) // n_groups
+            putInt(3) // n_groups
             putLong(groupTableOffset.toLong())
             putInt(groupTableComp.size)
             put(0.toByte())
@@ -162,7 +167,6 @@ class DiscParserAndCliTest {
         val sha1 = MessageDigest.getInstance("SHA-1")
         val discHash = sha1.digest(discHeadBytes)
 
-        // Build wia_file_head_t (0x48 bytes)
         val fileHeadBytes = ByteArray(fileHeadSize)
         ByteBuffer.wrap(fileHeadBytes).order(ByteOrder.BIG_ENDIAN).apply {
             put('R'.code.toByte()); put('V'.code.toByte()); put('Z'.code.toByte()); put(0x01.toByte())
@@ -176,15 +180,16 @@ class DiscParserAndCliTest {
         val fhHash = sha1.digest(fileHeadBytes.copyOfRange(0, 0x34))
         System.arraycopy(fhHash, 0, fileHeadBytes, 0x34, 20)
 
-        // Assemble full RVZ binary
-        val rvzBinary = ByteArray(totalFileSize)
-        System.arraycopy(fileHeadBytes, 0, rvzBinary, 0, fileHeadBytes.size)
-        System.arraycopy(discHeadBytes, 0, rvzBinary, fileHeadSize, discHeadBytes.size)
-        System.arraycopy(compressedChunk, 0, rvzBinary, groupDataOffset, compressedChunk.size)
-        System.arraycopy(rawDataComp, 0, rvzBinary, rawDataTableOffset, rawDataComp.size)
-        System.arraycopy(groupTableComp, 0, rvzBinary, groupTableOffset, groupTableComp.size)
+        val rvzBinary = ByteArray(totalFileSize).apply {
+            fileHeadBytes.copyInto(this, 0)
+            discHeadBytes.copyInto(this, fileHeadSize)
+            chunk0Comp.copyInto(this, g0Off)
+            chunk1Comp.copyInto(this, g1Off)
+            chunk2Comp.copyInto(this, g2Off)
+            rawDataComp.copyInto(this, rawDataTableOffset)
+            groupTableComp.copyInto(this, groupTableOffset)
+        }
 
-        // 1. Decode RVZ -> ISO bytes and verify SHA-1 + exact byte reconstruction
         val decoder = RvzWiaDecoder(ByteArraySeekableSource(rvzBinary))
         val meta = decoder.readAndVerifyArchive(verifyHashes = true)
         assertTrue(meta.headerIntegrityVerified)
@@ -193,9 +198,8 @@ class DiscParserAndCliTest {
         decoder.streamDiscAsIso(meta) { _, bytes, len ->
             reconstructedIso.write(bytes, 0, len)
         }
-        assertArrayEquals(discChunk, reconstructedIso.toByteArray())
+        assertArrayEquals(discData, reconstructedIso.toByteArray())
 
-        // 2. Encode decoded disc -> WBFS container (with CRC32) and verify WBFS magic + sector count
         val wbfsOut = ByteArrayOutputStream()
         val sink = object : WbfsCodec.SplitOutputSink {
             override fun openNextPart(partIndex: Int): OutputStream = wbfsOut
@@ -203,11 +207,11 @@ class DiscParserAndCliTest {
         }
         val wbfsResult = WbfsCodec.writeWbfsContainer(
             isoFileSize = isoSize,
-            discHeader256 = discChunk.copyOf(0x100),
+            discHeader256 = discData.copyOf(0x100),
             keptBlockIndices = listOf(0),
             enableFat32Split = false,
             verifyCrc32 = true,
-            readBlock = { _, _ -> discChunk.copyOf(WbfsCodec.WBFS_SECTOR_SIZE) },
+            readBlock = { _, _ -> discData.copyOf(WbfsCodec.WBFS_SECTOR_SIZE) },
             sink = sink,
             onProgress = { _, _, _, _ -> },
         )
@@ -218,5 +222,281 @@ class DiscParserAndCliTest {
         assertEquals('S'.code.toByte(), wbfsBytes[3])
         assertEquals(1, wbfsResult.partCount)
         assertEquals(2L * WbfsCodec.WBFS_SECTOR_SIZE, wbfsResult.totalBytesWritten)
+    }
+
+    @Test
+    fun `real Wii RVZ with 128 KiB chunks wia_part_t pd0 pd1 exceptions and LFG reconstructs encrypted AES partition and WBFS`() = runBlocking {
+        // Disc layout:
+        //  - 0x00000..0x50000 (10 sectors): raw_data[0] (offset=0x80, size=0x4FF80) containing Wii partition table at 0x40000
+        //  - 0x50000..0x70000 (4 sectors):  raw_data[1] unencrypted partition header (ticket/tmd/cert/H3; data_off=0x20000, data_size=16*0x8000)
+        //  - 0x70000..0xB0000 (8 sectors):  part[0].pd0 (sectors 14..21, 2 RVZ 128-KiB groups)
+        //  - 0xB0000..0xF0000 (8 sectors):  part[0].pd1 (sectors 22..29, 2 RVZ 128-KiB groups: first uses RVZPack LFG, second has exception hash override)
+        val chunkSize = 0x20000 // 128 KiB (4 sectors/group)
+        val isoSize = 0xF0000L // 960 KiB
+        val partOffset = 0x50000L
+        val partKey = ByteArray(16) { (it + 0x11).toByte() }
+
+        // Build raw disc regions 0..0x70000
+        val rawRegion0 = ByteArray(0x50000)
+        "R8PP01".toByteArray().copyInto(rawRegion0, 0x00)
+        rawRegion0[0x18] = 0x5D.toByte(); rawRegion0[0x19] = 0x1C.toByte()
+        rawRegion0[0x1A] = 0x9E.toByte(); rawRegion0[0x1B] = 0xA3.toByte()
+        "SUPER PAPER MARIO\u0000".toByteArray().copyInto(rawRegion0, 0x20)
+        // Partition table 0 at 0x40000: count = 1, entries offset = 0x40020 >> 2
+        ByteBuffer.wrap(rawRegion0, 0x40000, 8).order(ByteOrder.BIG_ENDIAN).apply {
+            putInt(1)
+            putInt(0x40020 ushr 2)
+        }
+        // Entry 0 at 0x40020: offset = 0x50000 >> 2, type = 0 (DATA)
+        ByteBuffer.wrap(rawRegion0, 0x40020, 8).order(ByteOrder.BIG_ENDIAN).apply {
+            putInt(partOffset.toInt() ushr 2)
+            putInt(0)
+        }
+
+        val rawRegion1 = ByteArray(0x20000)
+        ByteBuffer.wrap(rawRegion1, 0x2B4, 12).order(ByteOrder.BIG_ENDIAN).apply {
+            putInt(0x10000 ushr 2) // tmdOff
+            putInt(0x20000 ushr 2) // dataOff
+            putInt((16 * 0x8000) ushr 2) // dataSize = 16 encrypted sectors
+        }
+
+        // Partition decrypted payloads: 16 sectors * 0x7C00 bytes
+        val pd0g0Payload = ByteArray(4 * 0x7C00) { ((it * 7) and 0xFF).toByte() }
+        val pd0g1Payload = ByteArray(4 * 0x7C00) { ((it * 13 + 5) and 0xFF).toByte() }
+
+        // pd1 group 0: generated by LFG seed
+        val lfgSeed = IntArray(LaggedFibonacciGenerator.SEED_SIZE) { (0x12345678 + it * 977) }
+        val lfg = LaggedFibonacciGenerator().apply { initialize(lfgSeed) }
+        val pd1g0Payload = ByteArray(4 * 0x7C00)
+        lfg.getBytes(pd1g0Payload.size, pd1g0Payload, 0)
+
+        // pd1 group 1: literal payload + custom 20-byte exception hash at hash offset 0x000 (sector 0 H0[0])
+        val pd1g1Payload = ByteArray(4 * 0x7C00) { ((it * 3 + 19) and 0xFF).toByte() }
+        val customExHash = ByteArray(20) { (0xA0 + it).toByte() }
+
+        fun makeUnpackedPartGroup(payload: ByteArray, exOffset: Int? = null, exHash: ByteArray? = null): ByteArray {
+            val out = ByteArrayOutputStream()
+            if (exOffset != null && exHash != null) {
+                out.write(0); out.write(1) // n_exceptions = 1
+                out.write((exOffset ushr 8) and 0xFF); out.write(exOffset and 0xFF)
+                out.write(exHash)
+            } else {
+                out.write(0); out.write(0) // n_exceptions = 0
+            }
+            out.write(payload)
+            return out.toByteArray()
+        }
+
+        fun makeRvzPackedLfgGroup(lfgByteCount: Int, seed: IntArray): ByteArray {
+            val buf = ByteBuffer.allocate(4 + 2 + 4 + seed.size * 4).order(ByteOrder.BIG_ENDIAN)
+            buf.putInt(2) // n_exceptions = 0 (2 literal bytes)
+            buf.putShort(0)
+            buf.putInt(lfgByteCount or Int.MIN_VALUE)
+            seed.forEach { buf.putInt(it) }
+            return buf.array()
+        }
+
+        // Encode all 8 groups (raw: 3 + 1, pd0: 2, pd1: 2)
+        val groupDatas = mutableListOf<Triple<ByteArray, Boolean, Int>>() // (storedBytes, isCompressed, rvzPackedSize)
+        groupDatas += Triple(Zstd.compress(rawRegion0.copyOfRange(0x00000, 0x20000), 3), true, 0)
+        groupDatas += Triple(Zstd.compress(rawRegion0.copyOfRange(0x20000, 0x40000), 3), true, 0)
+        groupDatas += Triple(Zstd.compress(rawRegion0.copyOfRange(0x40000, 0x50000), 3), true, 0)
+        groupDatas += Triple(Zstd.compress(rawRegion1, 3), true, 0)
+        groupDatas += Triple(Zstd.compress(makeUnpackedPartGroup(pd0g0Payload), 3), true, 0)
+        groupDatas += Triple(Zstd.compress(makeUnpackedPartGroup(pd0g1Payload), 3), true, 0)
+
+        val packedPd1g0 = makeRvzPackedLfgGroup(pd1g0Payload.size, lfgSeed)
+        groupDatas += Triple(Zstd.compress(packedPd1g0, 3), true, packedPd1g0.size)
+        groupDatas += Triple(Zstd.compress(makeUnpackedPartGroup(pd1g1Payload, 0x000, customExHash), 3), true, 0)
+
+        val fileHeadSize = 0x48
+        val discHeadSize = 0xDC
+        var cursor = (fileHeadSize + discHeadSize + 3) and 3.inv()
+        val groupOffsets = IntArray(groupDatas.size)
+        val blobStream = ByteArrayOutputStream()
+
+        fun padTo4(pos: Int, out: ByteArrayOutputStream): Int {
+            val aligned = (pos + 3) and 3.inv()
+            repeat(aligned - pos) { out.write(0) }
+            return aligned
+        }
+
+        cursor = padTo4(fileHeadSize + discHeadSize, blobStream) // relative to cursor
+        val headerBlob = ByteArrayOutputStream()
+        groupDatas.forEachIndexed { idx, (stored, _, _) ->
+            groupOffsets[idx] = cursor
+            headerBlob.write(stored)
+            cursor += stored.size
+            cursor = padTo4(cursor, headerBlob)
+        }
+
+        // Partition table (1 x 48 bytes)
+        val partTableOffset = cursor
+        val partBytes = ByteBuffer.allocate(48).order(ByteOrder.BIG_ENDIAN).apply {
+            put(partKey)
+            // pd0: sectors 14..21 (8 sectors), groupIndex = 4, nGroups = 2
+            putInt(14); putInt(8); putInt(4); putInt(2)
+            // pd1: sectors 22..29 (8 sectors), groupIndex = 6, nGroups = 2
+            putInt(22); putInt(8); putInt(6); putInt(2)
+        }.array()
+        val sha1 = MessageDigest.getInstance("SHA-1")
+        val partHash = sha1.digest(partBytes)
+        headerBlob.write(partBytes)
+        cursor = padTo4(cursor + partBytes.size, headerBlob)
+
+        // raw_data table (2 entries = 48 bytes)
+        val rawDataTableOffset = cursor
+        val rawDataUncomp = ByteBuffer.allocate(48).order(ByteOrder.BIG_ENDIAN).apply {
+            putLong(0x80L); putLong(0x4FF80L); putInt(0); putInt(3)
+            putLong(0x50000L); putLong(0x20000L); putInt(3); putInt(1)
+        }.array()
+        val rawDataComp = Zstd.compress(rawDataUncomp, 3)
+        headerBlob.write(rawDataComp)
+        cursor = padTo4(cursor + rawDataComp.size, headerBlob)
+
+        // rvz_group_t table (8 x 12 bytes)
+        val groupTableOffset = cursor
+        val groupTableUncomp = ByteBuffer.allocate(groupDatas.size * 12).order(ByteOrder.BIG_ENDIAN).apply {
+            groupDatas.forEachIndexed { idx, (stored, isComp, packedSz) ->
+                putInt(groupOffsets[idx] ushr 2)
+                putInt(if (isComp) (stored.size or Int.MIN_VALUE) else stored.size)
+                putInt(packedSz)
+            }
+        }.array()
+        val groupTableComp = Zstd.compress(groupTableUncomp, 3)
+        headerBlob.write(groupTableComp)
+        val totalFileSize = cursor + groupTableComp.size
+
+        val discHeadBytes = ByteArray(discHeadSize)
+        ByteBuffer.wrap(discHeadBytes).order(ByteOrder.BIG_ENDIAN).apply {
+            putInt(2) // Wii
+            putInt(5) // Zstandard
+            putInt(3)
+            putInt(chunkSize)
+            put(rawRegion0.copyOfRange(0, 0x80))
+            putInt(1) // n_part
+            putInt(48)
+            putLong(partTableOffset.toLong())
+            put(partHash)
+            putInt(2) // n_raw_data
+            putLong(rawDataTableOffset.toLong())
+            putInt(rawDataComp.size)
+            putInt(groupDatas.size)
+            putLong(groupTableOffset.toLong())
+            putInt(groupTableComp.size)
+            put(0.toByte())
+            put(ByteArray(7))
+        }
+        val discHash = sha1.digest(discHeadBytes)
+
+        val fileHeadBytes = ByteArray(fileHeadSize)
+        ByteBuffer.wrap(fileHeadBytes).order(ByteOrder.BIG_ENDIAN).apply {
+            put('R'.code.toByte()); put('V'.code.toByte()); put('Z'.code.toByte()); put(0x01.toByte())
+            putInt(0x01000000)
+            putInt(0x01000000)
+            putInt(discHeadSize)
+            put(discHash)
+            putLong(isoSize)
+            putLong(totalFileSize.toLong())
+        }
+        val fhHash = sha1.digest(fileHeadBytes.copyOfRange(0, 0x34))
+        System.arraycopy(fhHash, 0, fileHeadBytes, 0x34, 20)
+
+        val fullRvz = ByteArrayOutputStream(totalFileSize).apply {
+            write(fileHeadBytes)
+            write(discHeadBytes)
+            val prePad = ((fileHeadSize + discHeadSize + 3) and 3.inv()) - (fileHeadSize + discHeadSize)
+            repeat(prePad) { write(0) }
+            write(headerBlob.toByteArray())
+        }.toByteArray()
+
+        // Decode RVZ -> ISO
+        val decoder = RvzWiaDecoder(ByteArraySeekableSource(fullRvz))
+        val meta = decoder.readAndVerifyArchive(verifyHashes = true)
+        assertTrue(meta.headerIntegrityVerified)
+
+        val isoStream = ByteArrayOutputStream()
+        decoder.streamDiscAsIso(meta) { _, bytes, len ->
+            isoStream.write(bytes, 0, len)
+        }
+        val isoBytes = isoStream.toByteArray()
+        assertEquals(isoSize.toInt(), isoBytes.size)
+        assertArrayEquals(rawRegion0, isoBytes.copyOfRange(0, 0x50000))
+        assertArrayEquals(rawRegion1, isoBytes.copyOfRange(0x50000, 0x70000))
+
+        // Verify AES decryption + LFG + H0/H1/H2 + exception hash override across pd0 and pd1
+        val cipher = Cipher.getInstance("AES/CBC/NoPadding")
+        val keySpec = SecretKeySpec(partKey, "AES")
+        val zeroIv = IvParameterSpec(ByteArray(16))
+
+        fun decryptSector(sectorIndexOnDisc: Int): Pair<ByteArray, ByteArray> {
+            val base = sectorIndexOnDisc * 0x8000
+            cipher.init(Cipher.DECRYPT_MODE, keySpec, zeroIv)
+            val decHash = cipher.doFinal(isoBytes, base, 0x400)
+            val dataIv = IvParameterSpec(isoBytes.copyOfRange(base + 0x3D0, base + 0x3E0))
+            cipher.init(Cipher.DECRYPT_MODE, keySpec, dataIv)
+            val decPayload = cipher.doFinal(isoBytes, base + 0x400, 0x7C00)
+            return decHash to decPayload
+        }
+
+        // Check pd0 sectors (14..21)
+        for (s in 0 until 4) {
+            val (decHash, decPay) = decryptSector(14 + s)
+            assertArrayEquals(pd0g0Payload.copyOfRange(s * 0x7C00, (s + 1) * 0x7C00), decPay)
+            // Verify H0[0] matches SHA-1 of first 0x400 bytes of payload
+            val expectedH0 = sha1.digest(decPay.copyOfRange(0, 0x400))
+            assertArrayEquals(expectedH0, decHash.copyOfRange(0, 20))
+        }
+        for (s in 0 until 4) {
+            val (_, decPay) = decryptSector(18 + s)
+            assertArrayEquals(pd0g1Payload.copyOfRange(s * 0x7C00, (s + 1) * 0x7C00), decPay)
+        }
+
+        // Check pd1 group 0 (sectors 22..25, LFG)
+        for (s in 0 until 4) {
+            val (_, decPay) = decryptSector(22 + s)
+            assertArrayEquals(pd1g0Payload.copyOfRange(s * 0x7C00, (s + 1) * 0x7C00), decPay)
+        }
+
+        // Check pd1 group 1 (sectors 26..29, literal + custom exception hash override at offset 0x000)
+        for (s in 0 until 4) {
+            val (decHash, decPay) = decryptSector(26 + s)
+            assertArrayEquals(pd1g1Payload.copyOfRange(s * 0x7C00, (s + 1) * 0x7C00), decPay)
+            if (s == 0) {
+                assertArrayEquals(customExHash, decHash.copyOfRange(0, 20))
+            }
+        }
+
+        // Also test WBFS export pipeline from this RVZ
+        val session = decoder.openSession(meta)
+        val wbfsPartitions = WbfsCodec.readWiiPartitionTable { off, len ->
+            decoder.readDiscBlock(meta, off, len, session)
+        }
+        assertEquals(1, wbfsPartitions.size)
+        val keptBlocks = WbfsCodec.computeKeptBlockIndices(isoSize, wbfsPartitions, scrubUpdatePartition = true)
+        assertEquals(listOf(0), keptBlocks)
+
+        val wbfsOut = ByteArrayOutputStream()
+        val sink = object : WbfsCodec.SplitOutputSink {
+            override fun openNextPart(partIndex: Int): OutputStream = wbfsOut
+            override fun close() = Unit
+        }
+        WbfsCodec.writeWbfsContainer(
+            isoFileSize = isoSize,
+            discHeader256 = decoder.readDiscBlock(meta, 0L, 0x100, session),
+            keptBlockIndices = keptBlocks,
+            enableFat32Split = false,
+            verifyCrc32 = true,
+            readBlock = { blockIdx, blockSize ->
+                val off = blockIdx.toLong() * blockSize
+                val len = minOf(blockSize.toLong(), isoSize - off).toInt().coerceAtLeast(0)
+                if (len == 0) ByteArray(blockSize) else decoder.readDiscBlock(meta, off, len, session)
+            },
+            sink = sink,
+            onProgress = { _, _, _, _ -> },
+        )
+        val wbfsBytes = wbfsOut.toByteArray()
+        assertEquals('W'.code.toByte(), wbfsBytes[0])
+        assertEquals('R'.code.toByte(), wbfsBytes[WbfsCodec.WBFS_SECTOR_SIZE + 0]) // reconstructed block 0 preserved Game ID
     }
 }
