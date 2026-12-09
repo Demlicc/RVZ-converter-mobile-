@@ -1,6 +1,6 @@
 {
   "name": "RVZ Converter",
-  "description": "Reiner Wii Disc-Image Converter für .rvz/.wia zu unkomprimierten .iso-Dateien mit Dolphin-inspiriertem Workflow unter GPL-3.0.",
+  "description": "A tiny mobile version of the Dolphin Converter workflow for converting RVZ files to WBFS or ISO. Independent project, licensed under GPL-3.0.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }
