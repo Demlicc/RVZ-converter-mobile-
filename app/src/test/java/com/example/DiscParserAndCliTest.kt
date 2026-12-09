@@ -9,7 +9,6 @@ import com.example.worker.WiiDiscHeaderParser
 import com.example.worker.codec.ByteArraySeekableSource
 import com.example.worker.codec.LaggedFibonacciGenerator
 import com.example.worker.codec.RvzWiaDecoder
-import com.example.worker.codec.WbfsCodec
 import com.github.luben.zstd.Zstd
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
@@ -17,7 +16,6 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
-import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.MessageDigest
@@ -58,30 +56,6 @@ class DiscParserAndCliTest {
     }
 
     @Test
-    fun `cli builder generates wit split command for dual layer wbfs`() {
-        val brawl = PreviewDiscCatalog.loadSampleBatch().first { it.gameId == "RSBP01" }
-        val options = ConversionOptions(
-            targetFormat = TargetFormat.WBFS,
-            targetFolderLabel = "WiiUSB",
-            enableFat32Split = true,
-            verifyIntegrity = true,
-            scrubUpdatePartition = true,
-        )
-
-        val cmd = CliCommandBuilder.buildCommandPreview(brawl, options)
-        val outFiles = CliCommandBuilder.buildOutputFileNames(brawl, options)
-
-        assertTrue(cmd.contains("dolphin-tool convert"))
-        assertTrue(cmd.contains("wit copy"))
-        assertTrue(cmd.contains("--split --split-size 4G"))
-        assertTrue(cmd.contains("--psel data"))
-        assertEquals(
-            listOf("Super Smash Bros. Brawl [RSBP01].wbfs", "Super Smash Bros. Brawl [RSBP01].wbf1"),
-            outFiles,
-        )
-    }
-
-    @Test
     fun `cli builder generates dolphin-tool iso command`() {
         val mkw = PreviewDiscCatalog.loadSampleBatch().first { it.gameId == "RMCP01" }
         val options = ConversionOptions(
@@ -100,7 +74,7 @@ class DiscParserAndCliTest {
     }
 
     @Test
-    fun `real RVZ zstd archive with 12-byte rvz_group_t decodes to ISO and encodes to WBFS`() = runBlocking {
+    fun `real RVZ zstd archive with 12-byte rvz_group_t decodes to ISO`() = runBlocking {
         // Test real Dolphin RVZ raw_data[0] behavior: raw_data_off = 0x80, raw_data_size = 0x4FF80 (total 0x50000 bytes across 3 128-KiB groups)
         val chunkSize = 0x20000 // 128 KiB
         val isoSize = 0x50000L // 320 KiB
@@ -199,33 +173,10 @@ class DiscParserAndCliTest {
             reconstructedIso.write(bytes, 0, len)
         }
         assertArrayEquals(discData, reconstructedIso.toByteArray())
-
-        val wbfsOut = ByteArrayOutputStream()
-        val sink = object : WbfsCodec.SplitOutputSink {
-            override fun openNextPart(partIndex: Int): OutputStream = wbfsOut
-            override fun close() = Unit
-        }
-        val wbfsResult = WbfsCodec.writeWbfsContainer(
-            isoFileSize = isoSize,
-            discHeader256 = discData.copyOf(0x100),
-            keptBlockIndices = listOf(0),
-            enableFat32Split = false,
-            verifyCrc32 = true,
-            readBlock = { _, _ -> discData.copyOf(WbfsCodec.WBFS_SECTOR_SIZE) },
-            sink = sink,
-            onProgress = { _, _, _, _ -> },
-        )
-        val wbfsBytes = wbfsOut.toByteArray()
-        assertEquals('W'.code.toByte(), wbfsBytes[0])
-        assertEquals('B'.code.toByte(), wbfsBytes[1])
-        assertEquals('F'.code.toByte(), wbfsBytes[2])
-        assertEquals('S'.code.toByte(), wbfsBytes[3])
-        assertEquals(1, wbfsResult.partCount)
-        assertEquals(2L * WbfsCodec.WBFS_SECTOR_SIZE, wbfsResult.totalBytesWritten)
     }
 
     @Test
-    fun `real Wii RVZ with 128 KiB chunks wia_part_t pd0 pd1 exceptions and LFG reconstructs encrypted AES partition and WBFS`() = runBlocking {
+    fun `real Wii RVZ with 128 KiB chunks wia_part_t pd0 pd1 exceptions and LFG reconstructs encrypted AES partition`() = runBlocking {
         // Disc layout:
         //  - 0x00000..0x50000 (10 sectors): raw_data[0] (offset=0x80, size=0x4FF80) containing Wii partition table at 0x40000
         //  - 0x50000..0x70000 (4 sectors):  raw_data[1] unencrypted partition header (ticket/tmd/cert/H3; data_off=0x20000, data_size=16*0x8000)
@@ -466,37 +417,5 @@ class DiscParserAndCliTest {
                 assertArrayEquals(customExHash, decHash.copyOfRange(0, 20))
             }
         }
-
-        // Also test WBFS export pipeline from this RVZ
-        val session = decoder.openSession(meta)
-        val wbfsPartitions = WbfsCodec.readWiiPartitionTable { off, len ->
-            decoder.readDiscBlock(meta, off, len, session)
-        }
-        assertEquals(1, wbfsPartitions.size)
-        val keptBlocks = WbfsCodec.computeKeptBlockIndices(isoSize, wbfsPartitions, scrubUpdatePartition = true)
-        assertEquals(listOf(0), keptBlocks)
-
-        val wbfsOut = ByteArrayOutputStream()
-        val sink = object : WbfsCodec.SplitOutputSink {
-            override fun openNextPart(partIndex: Int): OutputStream = wbfsOut
-            override fun close() = Unit
-        }
-        WbfsCodec.writeWbfsContainer(
-            isoFileSize = isoSize,
-            discHeader256 = decoder.readDiscBlock(meta, 0L, 0x100, session),
-            keptBlockIndices = keptBlocks,
-            enableFat32Split = false,
-            verifyCrc32 = true,
-            readBlock = { blockIdx, blockSize ->
-                val off = blockIdx.toLong() * blockSize
-                val len = minOf(blockSize.toLong(), isoSize - off).toInt().coerceAtLeast(0)
-                if (len == 0) ByteArray(blockSize) else decoder.readDiscBlock(meta, off, len, session)
-            },
-            sink = sink,
-            onProgress = { _, _, _, _ -> },
-        )
-        val wbfsBytes = wbfsOut.toByteArray()
-        assertEquals('W'.code.toByte(), wbfsBytes[0])
-        assertEquals('R'.code.toByte(), wbfsBytes[WbfsCodec.WBFS_SECTOR_SIZE + 0]) // reconstructed block 0 preserved Game ID
     }
 }

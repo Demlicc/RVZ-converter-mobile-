@@ -22,12 +22,7 @@ enum class TargetFormat(
     ISO(
         extension = "iso",
         label = "ISO (Unkomprimiert)",
-        technicalSubtitle = "1:1 Disc-Abbild · 4,38 GB / 7,92 GB",
-    ),
-    WBFS(
-        extension = "wbfs",
-        label = "WBFS (Wii USB Loader)",
-        technicalSubtitle = "Optimiertes Format · Sparse / FAT32-Split fähig",
+        technicalSubtitle = "1:1 Disc-Abbild · Single-Layer (4,38 GB) / Dual-Layer (7,92 GB)",
     ),
 }
 
@@ -36,7 +31,6 @@ enum class DiscConversionStatus(val label: String) {
     QUEUED("In Warteschlange"),
     VERIFYING("Integrität wird geprüft"),
     CONVERTING("Wird konvertiert"),
-    SPLITTING("FAT32-Splitting"),
     COMPLETED("Konvertiert"),
     FAILED("Fehler"),
     CANCELLED("Abgebrochen"),
@@ -71,37 +65,25 @@ data class WiiDiscItem(
     val region: DiscRegion,
     val sourceSizeBytes: Long,
     val estimatedIsoBytes: Long,
-    val estimatedWbfsBytes: Long,
     val sourceUri: Uri? = null,
     val isPreviewSample: Boolean = false,
     val isDualLayer: Boolean = false,
-    val hasUpdatePartition: Boolean = true,
     val compressionInfo: String = "RVZ · Zstandard (Lv. 5) · 128 KiB",
     val status: DiscConversionStatus = DiscConversionStatus.IDLE,
     val progress: Float = 0f,
     val outputSummary: String? = null,
 ) {
-    val requiresFat32SplitForWbfs: Boolean
-        get() = estimatedWbfsBytes > FAT32_SPLIT_THRESHOLD_BYTES
-
-    val requiresFat32SplitForIso: Boolean
-        get() = estimatedIsoBytes > FAT32_SPLIT_THRESHOLD_BYTES
-
     companion object {
-        // 4 GiB - 32 KiB standard FAT32 WBFS split boundary (wit / Wii Backup Manager standard)
-        const val FAT32_SPLIT_THRESHOLD_BYTES: Long = 4_294_934_528L
         const val WII_SINGLE_LAYER_ISO_BYTES: Long = 4_699_979_776L
         const val WII_DUAL_LAYER_ISO_BYTES: Long = 8_511_160_320L
     }
 }
 
 data class ConversionOptions(
-    val targetFormat: TargetFormat = TargetFormat.WBFS,
+    val targetFormat: TargetFormat = TargetFormat.ISO,
     val targetFolderUri: Uri? = null,
     val targetFolderLabel: String = "App-Exportverzeichnis (Standard)",
-    val enableFat32Split: Boolean = true,
     val verifyIntegrity: Boolean = true,
-    val scrubUpdatePartition: Boolean = true,
 )
 
 data class ConversionJobState(

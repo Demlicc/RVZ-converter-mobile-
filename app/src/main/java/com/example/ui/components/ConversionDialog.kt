@@ -23,6 +23,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Album
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.FolderOpen
@@ -84,27 +85,14 @@ fun ConversionDialog(
     targetItems: List<WiiDiscItem>,
     options: ConversionOptions,
     jobState: ConversionJobState,
-    onSelectFormat: (TargetFormat) -> Unit,
     onPickTargetFolder: () -> Unit,
-    onToggleFat32Split: (Boolean) -> Unit,
     onToggleIntegrity: (Boolean) -> Unit,
-    onToggleScrub: (Boolean) -> Unit,
     onStartConversion: () -> Unit,
     onCancelConversion: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val isBatch = targetItems.size > 1
-    val anyNeedsFat32Split = targetItems.any { it.requiresFat32SplitForWbfs }
-    val estimatedOutputTotal = targetItems.sumOf { item ->
-        when (options.targetFormat) {
-            TargetFormat.ISO -> item.estimatedIsoBytes
-            TargetFormat.WBFS -> if (options.scrubUpdatePartition) {
-                (item.estimatedWbfsBytes * 0.94).toLong()
-            } else {
-                item.estimatedWbfsBytes
-            }
-        }
-    }
+    val estimatedOutputTotal = targetItems.sumOf { it.estimatedIsoBytes }
 
     Dialog(
         onDismissRequest = { if (!jobState.isRunning) onDismiss() },
@@ -204,36 +192,20 @@ fun ConversionDialog(
                     // Configuration controls (locked during active conversion)
                     val controlsEnabled = !jobState.isRunning
 
-                    // 1. Target format selection
+                    // 1. Target format info (ISO only)
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
                             text = stringResource(R.string.label_target_format),
                             style = MaterialTheme.typography.titleSmall,
                             color = DolphinTextSecondary,
                         )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            TargetFormatCard(
-                                format = TargetFormat.WBFS,
-                                selected = options.targetFormat == TargetFormat.WBFS,
-                                enabled = controlsEnabled,
-                                onClick = { onSelectFormat(TargetFormat.WBFS) },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("format_wbfs_option"),
-                            )
-                            TargetFormatCard(
-                                format = TargetFormat.ISO,
-                                selected = options.targetFormat == TargetFormat.ISO,
-                                enabled = controlsEnabled,
-                                onClick = { onSelectFormat(TargetFormat.ISO) },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("format_iso_option"),
-                            )
-                        }
+                        IsoTargetFormatInfoCard(
+                            format = options.targetFormat,
+                            estimatedTotalBytes = estimatedOutputTotal,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("format_iso_info"),
+                        )
                     }
 
                     // 2. Target folder picker
@@ -306,34 +278,6 @@ fun ConversionDialog(
                                 onCheckedChange = onToggleIntegrity,
                                 testTag = "integrity_switch",
                             )
-
-                            HorizontalDivider(color = DolphinBorder.copy(alpha = 0.5f))
-
-                            AnimatedVisibility(visible = options.targetFormat == TargetFormat.WBFS) {
-                                Column {
-                                    OptionSwitchRow(
-                                        title = stringResource(R.string.label_scrub_partitions),
-                                        subtitle = "Spart Speicher durch Entfernen von System-Update-Partitionen",
-                                        checked = options.scrubUpdatePartition,
-                                        enabled = controlsEnabled,
-                                        onCheckedChange = onToggleScrub,
-                                        testTag = "scrub_switch",
-                                    )
-                                    HorizontalDivider(color = DolphinBorder.copy(alpha = 0.5f))
-                                    OptionSwitchRow(
-                                        title = stringResource(R.string.label_fat32_split),
-                                        subtitle = if (anyNeedsFat32Split) {
-                                            "Erkannt: Mind. 1 Dual-Layer/4GB+ Image wird automatisch gesplittet"
-                                        } else {
-                                            "Aktiviert automatische 4-GiB-Segmente für SD/USB-FAT32-Laufwerke"
-                                        },
-                                        checked = options.enableFat32Split,
-                                        enabled = controlsEnabled,
-                                        onCheckedChange = onToggleFat32Split,
-                                        testTag = "fat32_split_switch",
-                                    )
-                                }
-                            }
                         }
                     }
 
@@ -448,47 +392,59 @@ fun ConversionDialog(
 }
 
 @Composable
-private fun TargetFormatCard(
+private fun IsoTargetFormatInfoCard(
     format: TargetFormat,
-    selected: Boolean,
-    enabled: Boolean,
-    onClick: () -> Unit,
+    estimatedTotalBytes: Long,
     modifier: Modifier = Modifier,
 ) {
     Surface(
-        onClick = onClick,
-        enabled = enabled,
         shape = RoundedCornerShape(10.dp),
-        color = if (selected) DolphinBluePrimary.copy(alpha = 0.14f) else DolphinSurfaceElevated,
-        border = BorderStroke(
-            width = if (selected) 1.5.dp else 1.dp,
-            color = if (selected) DolphinBluePrimary else DolphinBorder,
-        ),
-        modifier = modifier.minimumInteractiveComponentSize(),
+        color = DolphinBluePrimary.copy(alpha = 0.14f),
+        border = BorderStroke(1.5.dp, DolphinBluePrimary),
+        modifier = modifier,
     ) {
-        Column(
-            modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text(
-                text = ".${format.extension.uppercase()}",
-                style = MaterialTheme.typography.titleMedium,
-                color = if (selected) DolphinBluePrimary else MaterialTheme.colorScheme.onSurface,
+            Icon(
+                imageVector = Icons.Filled.Album,
+                contentDescription = null,
+                tint = DolphinBluePrimary,
+                modifier = Modifier.size(24.dp),
             )
-            Text(
-                text = format.label,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                text = format.technicalSubtitle,
-                style = MaterialTheme.typography.labelSmall,
-                color = DolphinTextSecondary,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = ".${format.extension.uppercase()}",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = DolphinBluePrimary,
+                    )
+                    Text(
+                        text = format.label,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Text(
+                    text = "${format.technicalSubtitle} · Geschätzt: ${formatByteSize(estimatedTotalBytes)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = DolphinTextSecondary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
     }
 }

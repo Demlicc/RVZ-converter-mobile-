@@ -107,6 +107,7 @@ fun DolphinTopToolbar(
     onConvertAll: () -> Unit,
     onClearList: () -> Unit,
     onExitPreview: () -> Unit,
+    onOpenLicense: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Surface(
@@ -190,43 +191,61 @@ fun DolphinTopToolbar(
                     }
                 }
 
-                if (isPreviewMode) {
-                    Surface(
-                        onClick = onExitPreview,
-                        enabled = !isBusy,
-                        shape = RoundedCornerShape(10.dp),
-                        color = DolphinSurfaceElevated,
-                        border = BorderStroke(1.dp, DolphinBorder),
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("exit_preview_button"),
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Close,
-                                contentDescription = "Vorschau schließen und zur Startseite zurück",
-                                tint = if (isBusy) DolphinTextMuted else MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.size(20.dp),
-                            )
-                        }
-                    }
-                } else if (hasDiscs) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
                     IconButton(
-                        onClick = onClearList,
-                        enabled = !isBusy,
+                        onClick = onOpenLicense,
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
-                            .testTag("clear_list_button"),
+                            .testTag("open_license_dialog_button"),
                     ) {
                         Icon(
-                            imageVector = Icons.Filled.DeleteOutline,
-                            contentDescription = stringResource(R.string.action_clear_list),
-                            tint = if (isBusy) DolphinTextMuted else DolphinTextSecondary,
+                            imageVector = Icons.Filled.Info,
+                            contentDescription = stringResource(R.string.action_license_info),
+                            tint = DolphinTextSecondary,
                         )
+                    }
+
+                    if (isPreviewMode) {
+                        Surface(
+                            onClick = onExitPreview,
+                            enabled = !isBusy,
+                            shape = RoundedCornerShape(10.dp),
+                            color = DolphinSurfaceElevated,
+                            border = BorderStroke(1.dp, DolphinBorder),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("exit_preview_button"),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Close,
+                                    contentDescription = "Vorschau schließen und zur Startseite zurück",
+                                    tint = if (isBusy) DolphinTextMuted else MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                        }
+                    } else if (hasDiscs) {
+                        IconButton(
+                            onClick = onClearList,
+                            enabled = !isBusy,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("clear_list_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.DeleteOutline,
+                                contentDescription = stringResource(R.string.action_clear_list),
+                                tint = if (isBusy) DolphinTextMuted else DolphinTextSecondary,
+                            )
+                        }
                     }
                 }
             }
@@ -605,7 +624,7 @@ private fun DiscLibraryRowCard(
 
     val borderColor = when (disc.status) {
         DiscConversionStatus.COMPLETED -> StatusSuccess.copy(alpha = 0.55f)
-        DiscConversionStatus.CONVERTING, DiscConversionStatus.VERIFYING, DiscConversionStatus.SPLITTING ->
+        DiscConversionStatus.CONVERTING, DiscConversionStatus.VERIFYING ->
             DolphinBluePrimary.copy(alpha = 0.7f)
         DiscConversionStatus.FAILED -> StatusError.copy(alpha = 0.6f)
         else -> DolphinBorder
@@ -671,13 +690,6 @@ private fun DiscLibraryRowCard(
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurface,
                         )
-                        if (disc.requiresFat32SplitForWbfs) {
-                            Text(
-                                text = "FAT32-Split",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = StatusWarning,
-                            )
-                        }
                     }
 
                     Box(
@@ -732,7 +744,6 @@ private fun DiscLibraryRowCard(
                             RegionBadge(region = disc.region)
                             SizeBadge(
                                 sizeText = formatByteSize(disc.sourceSizeBytes),
-                                showSplitBadge = disc.requiresFat32SplitForWbfs,
                             )
                         }
                     }
@@ -866,8 +877,7 @@ private fun DiscStatusFooter(
             }
 
             if (disc.status == DiscConversionStatus.CONVERTING ||
-                disc.status == DiscConversionStatus.VERIFYING ||
-                disc.status == DiscConversionStatus.SPLITTING
+                disc.status == DiscConversionStatus.VERIFYING
             ) {
                 Text(
                     text = "${(animatedProgress * 100).toInt()}%",
@@ -878,12 +888,11 @@ private fun DiscStatusFooter(
         }
 
         if (disc.status == DiscConversionStatus.CONVERTING ||
-            disc.status == DiscConversionStatus.VERIFYING ||
-            disc.status == DiscConversionStatus.SPLITTING
+            disc.status == DiscConversionStatus.VERIFYING
         ) {
             LinearProgressIndicator(
                 progress = { animatedProgress },
-                color = if (disc.status == DiscConversionStatus.SPLITTING) StatusWarning else DolphinBluePrimary,
+                color = DolphinBluePrimary,
                 trackColor = DolphinObsidian,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -982,30 +991,18 @@ fun RegionBadge(region: DiscRegion) {
 }
 
 @Composable
-private fun SizeBadge(sizeText: String, showSplitBadge: Boolean) {
+private fun SizeBadge(sizeText: String) {
     Surface(
         color = DolphinSurface,
         shape = RoundedCornerShape(6.dp),
-        border = BorderStroke(1.dp, if (showSplitBadge) StatusWarning.copy(alpha = 0.45f) else DolphinBorder),
+        border = BorderStroke(1.dp, DolphinBorder),
     ) {
-        Row(
+        Text(
+            text = sizeText,
+            style = MaterialTheme.typography.labelMedium,
+            color = DolphinTextSecondary,
             modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            Text(
-                text = sizeText,
-                style = MaterialTheme.typography.labelMedium,
-                color = DolphinTextSecondary,
-            )
-            if (showSplitBadge) {
-                Text(
-                    text = "· 4GB+",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = StatusWarning,
-                )
-            }
-        }
+        )
     }
 }
 
@@ -1143,6 +1140,7 @@ fun DolphinBottomStatusBar(
     targetFolderLabel: String,
     statusMessage: String,
     isRunning: Boolean,
+    onOpenLicense: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Surface(
@@ -1178,19 +1176,41 @@ fun DolphinBottomStatusBar(
                 )
             }
 
-            Spacer(Modifier.width(12.dp))
+            Spacer(Modifier.width(8.dp))
 
-            Text(
-                text = if (discCount > 0) {
-                    "$discCount Datei(en) · ${formatByteSize(totalBytes)} · ${targetFormat.name}"
-                } else {
-                    "Ziel: ${targetFormat.name} ($targetFolderLabel)"
-                },
-                style = MaterialTheme.typography.labelSmall,
-                color = DolphinTextSecondary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = if (discCount > 0) {
+                        "$discCount Datei(en) · ${formatByteSize(totalBytes)} · ${targetFormat.name}"
+                    } else {
+                        "Ziel: ${targetFormat.name} ($targetFolderLabel)"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = DolphinTextSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+
+                Surface(
+                    onClick = onOpenLicense,
+                    shape = RoundedCornerShape(6.dp),
+                    color = DolphinBluePrimary.copy(alpha = 0.12f),
+                    border = BorderStroke(1.dp, DolphinBluePrimary.copy(alpha = 0.4f)),
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("bottom_license_badge"),
+                ) {
+                    Text(
+                        text = stringResource(R.string.license_badge),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = DolphinBluePrimary,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    )
+                }
+            }
         }
     }
 }

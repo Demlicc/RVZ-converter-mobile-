@@ -43,6 +43,7 @@ import com.example.ui.components.DolphinBottomStatusBar
 import com.example.ui.components.DolphinTopToolbar
 import com.example.ui.components.EmptyDiscLibraryState
 import com.example.ui.components.HeaderDetailsDialog
+import com.example.ui.components.LicenseInfoDialog
 import com.example.ui.theme.DolphinBluePrimary
 import com.example.ui.theme.DolphinObsidian
 import com.example.ui.theme.DolphinSurface
@@ -178,6 +179,7 @@ fun RvzConverterScreen(
                 onConvertAll = { viewModel.openBatchConversionDialog() },
                 onClearList = { viewModel.clearAllDiscs() },
                 onExitPreview = { viewModel.exitPreviewToStart() },
+                onOpenLicense = { viewModel.openLicenseDialog() },
             )
 
             if (uiState.isScanningFiles) {
@@ -265,6 +267,7 @@ fun RvzConverterScreen(
                 targetFolderLabel = uiState.options.targetFolderLabel,
                 statusMessage = uiState.statusBarMessage,
                 isRunning = uiState.jobState.isRunning,
+                onOpenLicense = { viewModel.openLicenseDialog() },
             )
         }
     }
@@ -275,11 +278,8 @@ fun RvzConverterScreen(
             targetItems = targetItems,
             options = uiState.options,
             jobState = uiState.jobState,
-            onSelectFormat = viewModel::setTargetFormat,
             onPickTargetFolder = { pickTargetFolderLauncher.launch(null) },
-            onToggleFat32Split = viewModel::setFat32Split,
             onToggleIntegrity = viewModel::setVerifyIntegrity,
-            onToggleScrub = viewModel::setScrubUpdatePartition,
             onStartConversion = viewModel::startConversion,
             onCancelConversion = viewModel::cancelConversion,
             onDismiss = viewModel::dismissConversionDialog,
@@ -292,6 +292,12 @@ fun RvzConverterScreen(
             isBusy = uiState.jobState.isRunning,
             onConvertThisDisc = { viewModel.openSingleConversionDialog(disc) },
             onDismiss = { viewModel.inspectDisc(null) },
+        )
+    }
+
+    if (uiState.licenseDialogVisible) {
+        LicenseInfoDialog(
+            onDismiss = { viewModel.dismissLicenseDialog() },
         )
     }
 }

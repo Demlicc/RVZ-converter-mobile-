@@ -12,14 +12,12 @@ import kotlinx.coroutines.withContext
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.UUID
-import kotlin.math.roundToLong
 
 object WiiDiscHeaderParser {
 
     private const val HEADER_READ_BYTES = 512
     private val RVZ_MAGIC = byteArrayOf('R'.code.toByte(), 'V'.code.toByte(), 'Z'.code.toByte(), 0x01)
     private val WIA_MAGIC = byteArrayOf('W'.code.toByte(), 'I'.code.toByte(), 'A'.code.toByte(), 0x01)
-    private val WBFS_MAGIC = byteArrayOf('W'.code.toByte(), 'B'.code.toByte(), 'F'.code.toByte(), 'S'.code.toByte())
 
     suspend fun parseUri(context: Context, uri: Uri): WiiDiscItem? = withContext(Dispatchers.IO) {
         val resolver = context.contentResolver
@@ -112,7 +110,7 @@ object WiiDiscHeaderParser {
 
     fun isSupportedDiscFile(fileName: String): Boolean {
         val lower = fileName.lowercase()
-        return lower.endsWith(".rvz") || lower.endsWith(".wia") || lower.endsWith(".iso") || lower.endsWith(".wbfs")
+        return lower.endsWith(".rvz") || lower.endsWith(".wia") || lower.endsWith(".iso")
     }
 
     internal fun inspectHeaderBytes(
@@ -123,7 +121,6 @@ object WiiDiscHeaderParser {
     ): WiiDiscItem {
         val isRvz = bytesRead >= 4 && bytes.copyOfRange(0, 4).contentEquals(RVZ_MAGIC)
         val isWia = bytesRead >= 4 && bytes.copyOfRange(0, 4).contentEquals(WIA_MAGIC)
-        val isWbfs = bytesRead >= 4 && bytes.copyOfRange(0, 4).contentEquals(WBFS_MAGIC)
         val hasRawWiiMagic = bytesRead >= 0x1C &&
             bytes[0x18] == 0x5D.toByte() &&
             bytes[0x19] == 0x1C.toByte() &&
@@ -135,17 +132,12 @@ object WiiDiscHeaderParser {
         var compressionInfo = when {
             isRvz -> "RVZ · Zstandard · 128 KiB Block"
             isWia -> "WIA · Komprimiertes Wii-Archiv"
-            isWbfs -> "WBFS · Sparse Wii Backup"
             hasRawWiiMagic -> "ISO · Unkomprimiert (1:1)"
             else -> inferFormatLabel(fileName)
         }
         var estimatedIso = WiiDiscItem.WII_SINGLE_LAYER_ISO_BYTES
 
         if (isRvz || isWia) {
-            // Exact Dolphin WIA/RVZ layout:
-            // wia_file_head_t (0x48 bytes): iso_file_size at 0x24 (u64 BE)
-            // wia_disc_t (starts at 0x48): compression at 0x4C (u32), chunk_size at 0x54 (u32),
-            // dhead (first 0x80 bytes of Wii disc) starts at 0x58 -> Game ID at 0x58, Title at 0x78
             if (bytesRead >= 0x30) {
                 val isoFileSize = ByteBuffer.wrap(bytes, 0x24, 8).order(ByteOrder.BIG_ENDIAN).long
                 if (isoFileSize in 1_000_000_000L..10_000_000_000L) {
@@ -180,10 +172,6 @@ object WiiDiscHeaderParser {
             if (isValidGameId(candidateId)) extractedGameId = candidateId
             val candidateTitle = readNullTerminatedAscii(bytes, 0x20, 64)
             if (candidateTitle.length >= 2) extractedTitle = candidateTitle
-        } else if (isWbfs && bytesRead >= 0x260) {
-            // Standard WBFS disc header starts at sector offset 0x200
-            val candidateId = readAscii(bytes, 0x200, 6)
-            if (isValidGameId(candidateId)) extractedGameId = candidateId
         }
 
         val fallbackId = extractGameIdFromFilename(fileName)
@@ -194,9 +182,6 @@ object WiiDiscHeaderParser {
         if (isDualLayer && estimatedIso == WiiDiscItem.WII_SINGLE_LAYER_ISO_BYTES) {
             estimatedIso = WiiDiscItem.WII_DUAL_LAYER_ISO_BYTES
         }
-        val estimatedWbfs = (fileSize * 1.08).roundToLong()
-            .coerceAtLeast(1_000_000L)
-            .coerceAtMost(estimatedIso)
 
         return WiiDiscItem(
             id = UUID.randomUUID().toString(),
@@ -206,9 +191,7 @@ object WiiDiscHeaderParser {
             region = region,
             sourceSizeBytes = fileSize,
             estimatedIsoBytes = estimatedIso,
-            estimatedWbfsBytes = estimatedWbfs,
             isDualLayer = isDualLayer,
-            hasUpdatePartition = true,
             compressionInfo = compressionInfo,
         )
     }
@@ -235,7 +218,6 @@ object WiiDiscHeaderParser {
         return when {
             lower.endsWith(".rvz") -> "RVZ · Zstandard · 128 KiB"
             lower.endsWith(".wia") -> "WIA · Komprimiertes Archiv"
-            lower.endsWith(".wbfs") -> "WBFS · Sparse Backup"
             lower.endsWith(".iso") -> "ISO · 1:1 Abbild"
             else -> "Wii Disc-Image"
         }
@@ -311,12 +293,10 @@ object PreviewDiscCatalog {
             gameTitle = "Mario Kart Wii",
             gameId = "RMCP01",
             region = DiscRegion.PAL,
-            sourceSizeBytes = 2_893_124_608L, // ~2.69 GB
+            sourceSizeBytes = 2_893_124_608L,
             estimatedIsoBytes = WiiDiscItem.WII_SINGLE_LAYER_ISO_BYTES,
-            estimatedWbfsBytes = 2_984_427_520L, // ~2.78 GB
             isPreviewSample = true,
             isDualLayer = false,
-            hasUpdatePartition = true,
             compressionInfo = "RVZ · Zstandard (Lv. 5) · 128 KiB",
         ),
         WiiDiscItem(
@@ -325,12 +305,10 @@ object PreviewDiscCatalog {
             gameTitle = "Super Mario Galaxy",
             gameId = "RMGP01",
             region = DiscRegion.PAL,
-            sourceSizeBytes = 3_468_697_600L, // ~3.23 GB
+            sourceSizeBytes = 3_468_697_600L,
             estimatedIsoBytes = WiiDiscItem.WII_SINGLE_LAYER_ISO_BYTES,
-            estimatedWbfsBytes = 3_571_974_144L, // ~3.33 GB
             isPreviewSample = true,
             isDualLayer = false,
-            hasUpdatePartition = true,
             compressionInfo = "RVZ · Zstandard (Lv. 5) · 128 KiB",
         ),
         WiiDiscItem(
@@ -339,12 +317,10 @@ object PreviewDiscCatalog {
             gameTitle = "The Legend of Zelda: Twilight Princess",
             gameId = "RZDP01",
             region = DiscRegion.PAL,
-            sourceSizeBytes = 1_194_328_064L, // ~1.11 GB
+            sourceSizeBytes = 1_194_328_064L,
             estimatedIsoBytes = WiiDiscItem.WII_SINGLE_LAYER_ISO_BYTES,
-            estimatedWbfsBytes = 1_235_222_528L, // ~1.15 GB
             isPreviewSample = true,
             isDualLayer = false,
-            hasUpdatePartition = true,
             compressionInfo = "RVZ · Zstandard (Lv. 5) · 128 KiB",
         ),
         WiiDiscItem(
@@ -353,12 +329,10 @@ object PreviewDiscCatalog {
             gameTitle = "Super Smash Bros. Brawl",
             gameId = "RSBP01",
             region = DiscRegion.PAL,
-            sourceSizeBytes = 6_982_459_392L, // ~6.50 GB Dual-Layer
+            sourceSizeBytes = 6_982_459_392L,
             estimatedIsoBytes = WiiDiscItem.WII_DUAL_LAYER_ISO_BYTES,
-            estimatedWbfsBytes = 7_310_131_200L, // ~6.81 GB (>4 GB FAT32 split!)
             isPreviewSample = true,
             isDualLayer = true,
-            hasUpdatePartition = true,
             compressionInfo = "RVZ · Dual-Layer · Zstandard (Lv. 5)",
         ),
         WiiDiscItem(
@@ -367,12 +341,10 @@ object PreviewDiscCatalog {
             gameTitle = "Metroid Prime: Trilogy",
             gameId = "R3ME01",
             region = DiscRegion.NTSC_U,
-            sourceSizeBytes = 7_451_828_224L, // ~6.94 GB Dual-Layer
+            sourceSizeBytes = 7_451_828_224L,
             estimatedIsoBytes = WiiDiscItem.WII_DUAL_LAYER_ISO_BYTES,
-            estimatedWbfsBytes = 7_795_113_984L, // ~7.26 GB (>4 GB FAT32 split!)
             isPreviewSample = true,
             isDualLayer = true,
-            hasUpdatePartition = true,
             compressionInfo = "RVZ · Dual-Layer · Zstandard (Lv. 5)",
         ),
     )

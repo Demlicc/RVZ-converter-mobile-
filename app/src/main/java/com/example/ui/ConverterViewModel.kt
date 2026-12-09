@@ -10,7 +10,6 @@ import com.example.model.ConversionOptions
 import com.example.model.DiscConversionStatus
 import com.example.model.LogLevel
 import com.example.model.SortColumn
-import com.example.model.TargetFormat
 import com.example.model.WiiDiscItem
 import com.example.worker.DiscConversionWorker
 import com.example.worker.DiscConverterEngine
@@ -36,6 +35,7 @@ data class ConverterUiState(
     val conversionTargetIds: List<String> = emptyList(),
     val jobState: ConversionJobState = ConversionJobState(),
     val inspectedDisc: WiiDiscItem? = null,
+    val licenseDialogVisible: Boolean = false,
     val statusBarMessage: String = "Bereit · Keine Dateien in Warteschlange",
 ) {
     val filteredDiscs: List<WiiDiscItem>
@@ -125,7 +125,7 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
             val uniqueNew = newItems.filterNot { "${it.fileName}_${it.sourceSizeBytes}" in existingKeys }
             val updated = state.discs + uniqueNew
             val msg = if (uniqueNew.isEmpty()) {
-                "Keine neuen unterstützten Disc-Images gefunden (.rvz/.wia/.iso/.wbfs)"
+                "Keine neuen unterstützten Disc-Images gefunden (.rvz/.wia/.iso)"
             } else {
                 "${uniqueNew.size} Disc-Image(s) hinzugefügt"
             }
@@ -192,6 +192,14 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update { it.copy(inspectedDisc = disc) }
     }
 
+    fun openLicenseDialog() {
+        _uiState.update { it.copy(licenseDialogVisible = true) }
+    }
+
+    fun dismissLicenseDialog() {
+        _uiState.update { it.copy(licenseDialogVisible = false) }
+    }
+
     fun openSingleConversionDialog(disc: WiiDiscItem) {
         _uiState.update {
             it.copy(
@@ -224,12 +232,6 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun setTargetFormat(format: TargetFormat) {
-        _uiState.update {
-            it.copy(options = it.options.copy(targetFormat = format))
-        }
-    }
-
     fun setTargetFolder(treeUri: Uri) {
         val context = getApplication<Application>()
         val label = WiiDiscHeaderParser.resolveFolderDisplayName(context, treeUri)
@@ -243,16 +245,8 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun setFat32Split(enabled: Boolean) {
-        _uiState.update { it.copy(options = it.options.copy(enableFat32Split = enabled)) }
-    }
-
     fun setVerifyIntegrity(enabled: Boolean) {
         _uiState.update { it.copy(options = it.options.copy(verifyIntegrity = enabled)) }
-    }
-
-    fun setScrubUpdatePartition(enabled: Boolean) {
-        _uiState.update { it.copy(options = it.options.copy(scrubUpdatePartition = enabled)) }
     }
 
     fun startConversion() {
@@ -386,8 +380,7 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
                 discs = s.discs.map { d ->
                     if (d.status == DiscConversionStatus.QUEUED ||
                         d.status == DiscConversionStatus.VERIFYING ||
-                        d.status == DiscConversionStatus.CONVERTING ||
-                        d.status == DiscConversionStatus.SPLITTING
+                        d.status == DiscConversionStatus.CONVERTING
                     ) {
                         d.copy(status = DiscConversionStatus.CANCELLED)
                     } else d

@@ -1,0 +1,23 @@
+SPDX-License-Identifier: GPL-3.0-or-later
+
+RVZ Converter (Wii Disc-Image ISO Utility)
+Licensed under the GNU General Public License, Version 3.0 or later.
+
+Full license text:
+https://www.gnu.org/licenses/gpl-3.0.txt
+
+Summary of License Terms:
+- You are free to run, study, share, and modify this software.
+- Modified versions and derivative works distributed to others must also
+  remain licensed under the GNU General Public License v3.0 (or later)
+  with corresponding source code made available.
+- This software is provided without any warranty ("AS IS").
+
+Upstream & Inspiration Attribution:
+- RVZ/WIA disc container decoding, partition verification logic,
+  dolphin-tool CLI syntax, and the dark-blue utility interface design are
+  adapted from and inspired by the Dolphin Emulator project
+  (https://github.com/dolphin-emu/dolphin), which is licensed under
+  GPL-2.0-or-later (compatible with GPL-3.0).
+- RVZ Converter is a standalone disc-image conversion utility and does
+  not include game emulation, controller, audio, or graphics playback code.

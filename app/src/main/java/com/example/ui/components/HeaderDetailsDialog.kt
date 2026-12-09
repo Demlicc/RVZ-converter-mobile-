@@ -43,7 +43,6 @@ import com.example.ui.theme.DolphinObsidian
 import com.example.ui.theme.DolphinSurface
 import com.example.ui.theme.DolphinSurfaceElevated
 import com.example.ui.theme.DolphinTextSecondary
-import com.example.ui.theme.StatusWarning
 
 @Composable
 fun HeaderDetailsDialog(
@@ -114,14 +113,9 @@ fun HeaderDetailsDialog(
                     MetadataRow("Format & Kompression", disc.compressionInfo, monospace = true)
                     MetadataRow("Aktuelle Größe", formatByteSize(disc.sourceSizeBytes), monospace = true)
                     MetadataRow("Geschätzte ISO (1:1)", formatByteSize(disc.estimatedIsoBytes), monospace = true)
-                    MetadataRow("Geschätzte WBFS", formatByteSize(disc.estimatedWbfsBytes), monospace = true)
                     MetadataRow(
-                        label = "Disc-Typ / FAT32",
-                        value = buildString {
-                            append(if (disc.isDualLayer) "Wii Dual-Layer (DVD9)" else "Wii Single-Layer (DVD5)")
-                            if (disc.requiresFat32SplitForWbfs) append(" · FAT32-Split erforderlich")
-                        },
-                        highlightWarning = disc.requiresFat32SplitForWbfs,
+                        label = "Disc-Typ",
+                        value = if (disc.isDualLayer) "Wii Dual-Layer (DVD9)" else "Wii Single-Layer (DVD5)",
                     )
                     MetadataRow(
                         label = "Quelle",
@@ -175,7 +169,6 @@ private fun MetadataRow(
     label: String,
     value: String,
     monospace: Boolean = false,
-    highlightWarning: Boolean = false,
 ) {
     Surface(
         color = DolphinObsidian,
@@ -195,7 +188,7 @@ private fun MetadataRow(
             Text(
                 text = value,
                 style = if (monospace) MaterialTheme.typography.labelMedium else MaterialTheme.typography.bodyMedium,
-                color = if (highlightWarning) StatusWarning else MaterialTheme.colorScheme.onSurface,
+                color = MaterialTheme.colorScheme.onSurface,
             )
         }
     }
