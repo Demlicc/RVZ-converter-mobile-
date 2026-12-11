@@ -114,7 +114,6 @@ class RvzWiaDecoder(private val source: SeekableByteSource) {
         val groups: List<GroupEntry>,
         val headerIntegrityVerified: Boolean,
     )
-
     fun readAndVerifyArchive(verifyHashes: Boolean = true): ArchiveMetadata {
         val fhBytes = source.readExactAt(0L, 0x48)
         require(fhBytes.size == 0x48) { "Datei zu klein für RVZ/WIA-Header (${fhBytes.size} Bytes)." }
@@ -209,7 +208,6 @@ class RvzWiaDecoder(private val source: SeekableByteSource) {
             comprData = comprData,
         )
 
-        // Read partitions (wia_part_t = 48 bytes per entry)
         val partitions = mutableListOf<PartitionEntry>()
         if (nParts > 0 && partOffset > 0L) {
             val pStride = partEntrySize.coerceAtLeast(48)
@@ -242,8 +240,6 @@ class RvzWiaDecoder(private val source: SeekableByteSource) {
             }
         }
 
-        // Read compressed raw_data table (wia_raw_data_t = 24 bytes per entry)
-        // Per WiaAndRvz.md: round raw_data_off down to previous multiple of 0x8000 and add delta to raw_data_size.
         val rawDataEntries = mutableListOf<RawDataEntry>()
         if (nRawData > 0 && rawDataOffset > 0L && rawDataSize > 0) {
             val compRawBytes = source.readExactAt(rawDataOffset, rawDataSize)
@@ -283,9 +279,6 @@ class RvzWiaDecoder(private val source: SeekableByteSource) {
             }
         }
 
-        // Read compressed group table:
-        //  - RVZ: rvz_group_t = 12 bytes (u32 data_off4, u32 data_size [MSB compressed], u32 rvz_packed_size)
-        //  - WIA: wia_group_t = 8 bytes  (u32 data_off4, u32 data_size)
         val groups = mutableListOf<GroupEntry>()
         if (nGroups > 0 && groupOffset > 0L && groupSize > 0) {
             val entryBytes = if (isRvz) 12 else 8
@@ -348,24 +341,15 @@ class RvzWiaDecoder(private val source: SeekableByteSource) {
         )
     }
 
-    /**
-     * Creates a stateful decoding session with a single-cluster and single-raw-group cache
-     * so sequential or random-access reads never re-decompress or re-encrypt the same cluster.
-     */
     fun openSession(meta: ArchiveMetadata): DecoderSession = DecoderSession(meta)
 
-    /**
-     * Streams the entire reconstructed 1:1 disc image from offset 0..isoFileSize sequentially.
-     * Independent 2-MiB Wii partition clusters are decoded & encrypted in parallel on Dispatchers.Default
-     * while strictly emitting chunks in sequential disc offset order.
-     */
     suspend fun streamDiscAsIso(
         meta: ArchiveMetadata,
         onChunk: suspend (discOffset: Long, bytes: ByteArray, length: Int) -> Unit,
     ) = coroutineScope {
         val session = openSession(meta)
         val totalIsoSize = meta.fileHeader.isoFileSize
-        val streamBufSize = 0x80000 // 512 KiB buffer for raw/unencrypted regions
+        val streamBufSize = 0x80000
         val rawBuf = ByteArray(streamBufSize)
         val workerScratch = ThreadLocal.withInitial { EncryptScratch() }
 
@@ -477,9 +461,6 @@ class RvzWiaDecoder(private val source: SeekableByteSource) {
         }
     }
 
-    /**
-     * Reads an arbitrary range from the reconstructed 1:1 disc (used for random access & inspection).
-     */
     fun readDiscBlock(
         meta: ArchiveMetadata,
         discOffset: Long,
@@ -500,7 +481,6 @@ class RvzWiaDecoder(private val source: SeekableByteSource) {
         val encHashBuf = ByteArray(HASH_SIZE)
         val encDataBuf = ByteArray(PAYLOAD_SIZE)
     }
-
     inner class DecoderSession(private val meta: ArchiveMetadata) {
         internal val chunkSize = meta.discHeader.chunkSize
         internal val sectorsPerGroup = chunkSize / SECTOR_SIZE
@@ -535,10 +515,9 @@ class RvzWiaDecoder(private val source: SeekableByteSource) {
 
         fun readRangeInto(discOffset: Long, outBuf: ByteArray, outOffset: Int, length: Int) {
             if (length <= 0) return
-            java.util.Arrays.fill(outBuf, outOffset, outOffset + length, 0.toByte())
+            Arrays.fill(outBuf, outOffset, outOffset + length, 0.toByte())
             val reqEnd = discOffset + length
 
-            // 1. Copy overlapping raw_data groups
             for (raw in rawRegions) {
                 val rawStart = raw.rawDataOffset
                 val rawEnd = rawStart + raw.rawDataSize
@@ -568,7 +547,6 @@ class RvzWiaDecoder(private val source: SeekableByteSource) {
                 }
             }
 
-            // 2. Copy overlapping Wii partition clusters (both pd0 and pd1 are encrypted + hashed)
             for (part in partRegions) {
                 if (part.endOffset <= discOffset) continue
                 if (part.startOffset >= reqEnd) break
@@ -597,7 +575,6 @@ class RvzWiaDecoder(private val source: SeekableByteSource) {
                 }
             }
 
-            // 3. Always supply the first 0x80 bytes of the disc from wia_disc_t.dhead
             if (discOffset < 0x80L) {
                 val hdrEnd = minOf(0x80L, reqEnd)
                 val hdrCopyLen = (hdrEnd - discOffset).toInt()
@@ -636,7 +613,8 @@ class RvzWiaDecoder(private val source: SeekableByteSource) {
                 }
 
                 if (meta.fileHeader.isRvz && group.rvzPackedSize > 0) {
-                    unpackRvzStream(afterCompr, 0, afterCompr.size, expectedBytes)
+                    val limitEnd = minOf(afterCompr.size, group.rvzPackedSize)
+                    unpackRvzStream(afterCompr, 0, limitEnd, expectedBytes)
                         ?: error("RVZ-Packing in Raw-Gruppe #$groupIdx ungültig.")
                 } else if (afterCompr.size >= expectedBytes) {
                     afterCompr
@@ -672,7 +650,6 @@ class RvzWiaDecoder(private val source: SeekableByteSource) {
             cachedClusterBytes = encrypted
             return encrypted
         }
-
         internal fun buildEncryptedClusterConcurrent(
             part: PartitionRegion,
             clusterIdx: Long,
@@ -683,7 +660,6 @@ class RvzWiaDecoder(private val source: SeekableByteSource) {
             val clusterStartSectorInRegion = clusterIdx * SECTORS_PER_CLUSTER
 
             if (sectorsPerGroup >= SECTORS_PER_CLUSTER) {
-                // Chunk size >= 2 MiB: a single group covers 1 or more full 64-sector clusters
                 val gInRegion = (clusterStartSectorInRegion / sectorsPerGroup).toInt()
                 val groupIdx = part.region.groupIndex + gInRegion
                 val groupFirstSector = gInRegion.toLong() * sectorsPerGroup
@@ -714,7 +690,6 @@ class RvzWiaDecoder(private val source: SeekableByteSource) {
                 )
             }
 
-            // Chunk size < 2 MiB (e.g. 128 KiB RVZ): merge up to (64 / sectorsPerGroup) groups for full H1/H2 reconstruction
             val clusterPayloads = ByteArray(clusterSectors * PAYLOAD_SIZE)
             val clusterExceptions = mutableListOf<ExceptionEntry>()
             var sectorOffsetInCluster = 0
@@ -809,8 +784,8 @@ class RvzWiaDecoder(private val source: SeekableByteSource) {
             }
 
             if (meta.fileHeader.isRvz && group.rvzPackedSize > 0) {
-                // Layout A (Dolphin WiaAndRvz.md): exception lists + payload were packed together via RVZPack
-                val fullUnpacked = unpackRvzWholeStream(afterCompr, 0, afterCompr.size)
+                val rvzEnd = minOf(afterCompr.size, group.rvzPackedSize)
+                val fullUnpacked = unpackRvzWholeStream(afterCompr, 0, rvzEnd)
                 if (fullUnpacked != null) {
                     val parsed = parseExceptionLists(fullUnpacked, 0, numExceptLists)
                     if (parsed != null) {
@@ -825,16 +800,15 @@ class RvzWiaDecoder(private val source: SeekableByteSource) {
                     }
                 }
 
-                // Layout B fallback: exception lists precede the RVZPack payload
                 val parsedBefore = parseExceptionLists(afterCompr, 0, numExceptLists)
                 if (parsedBefore != null) {
-                    val directUnpacked = unpackRvzStream(afterCompr, parsedBefore.nextOffset, afterCompr.size, expectedPayloadBytes)
+                    val directUnpacked = unpackRvzStream(afterCompr, parsedBefore.nextOffset, rvzEnd, expectedPayloadBytes)
                     if (directUnpacked != null) {
                         return DecodedPartGroup(parsedBefore.lists, directUnpacked)
                     }
                     val alignedBefore = (parsedBefore.nextOffset + 3) and -4
-                    if (alignedBefore != parsedBefore.nextOffset && alignedBefore <= afterCompr.size) {
-                        val alignedUnpacked = unpackRvzStream(afterCompr, alignedBefore, afterCompr.size, expectedPayloadBytes)
+                    if (alignedBefore != parsedBefore.nextOffset && alignedBefore <= rvzEnd) {
+                        val alignedUnpacked = unpackRvzStream(afterCompr, alignedBefore, rvzEnd, expectedPayloadBytes)
                         if (alignedUnpacked != null) {
                             return DecodedPartGroup(parsedBefore.lists, alignedUnpacked)
                         }
@@ -844,7 +818,6 @@ class RvzWiaDecoder(private val source: SeekableByteSource) {
                 error("RVZ-Packing der Partitions-Gruppe #$groupIdx konnte nicht dekodiert werden.")
             }
 
-            // Standard uncompressed / compressed without rvz_packed
             val parsed = parseExceptionLists(afterCompr, 0, numExceptLists)
                 ?: error("Exception-Liste in Partitions-Gruppe #$groupIdx ungültig.")
 
@@ -862,12 +835,6 @@ class RvzWiaDecoder(private val source: SeekableByteSource) {
             }
             return DecodedPartGroup(parsed.lists, payload)
         }
-
-        /**
-         * Reconstructs Wii sector H0/H1/H2 SHA-1 hashes across the full cluster, applies
-         * exception hash overrides, and encrypts each 0x8000-byte sector with AES-128-CBC
-         * using reusable scratch buffers to minimize heap allocations.
-         */
         private fun encryptWiiCluster(
             decryptedPayloads: ByteArray,
             payloadOffset: Int,
@@ -886,7 +853,6 @@ class RvzWiaDecoder(private val source: SeekableByteSource) {
             val encHashBuf = scratch.encHashBuf
             val encDataBuf = scratch.encDataBuf
 
-            // 1. Copy 0x7C00 payloads & compute H0 (31 x 20-byte hashes per sector)
             for (s in 0 until nSectors) {
                 val sOutBase = s * SECTOR_SIZE
                 val sPayBase = payloadOffset + s * PAYLOAD_SIZE
@@ -902,7 +868,6 @@ class RvzWiaDecoder(private val source: SeekableByteSource) {
                 }
             }
 
-            // 2. Compute H1 (8 sectors per subgroup) and H2 (up to 8 subgroups per cluster)
             Arrays.fill(h2Table, 0.toByte())
             for (sub in 0 until 8) {
                 val subStart = sub * 8
@@ -932,7 +897,6 @@ class RvzWiaDecoder(private val source: SeekableByteSource) {
                 System.arraycopy(h2Table, 0, out, sBase + 0x340, h2Table.size)
             }
 
-            // 3. Apply wia_except_list_t hash overrides before AES encryption
             for (ex in exceptions) {
                 val secIdx = ex.offset / HASH_SIZE
                 val inSecOff = ex.offset % HASH_SIZE
@@ -941,7 +905,6 @@ class RvzWiaDecoder(private val source: SeekableByteSource) {
                 }
             }
 
-            // 4. AES-128-CBC encrypt hash table (0x000..0x3FF) and payload (0x400..0x7FFF)
             for (s in 0 until nSectors) {
                 val sBase = s * SECTOR_SIZE
                 aesCipher.init(Cipher.ENCRYPT_MODE, keySpec, zeroIv)
