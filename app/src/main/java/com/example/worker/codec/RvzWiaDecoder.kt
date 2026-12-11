@@ -114,6 +114,7 @@ class RvzWiaDecoder(private val source: SeekableByteSource) {
         val groups: List<GroupEntry>,
         val headerIntegrityVerified: Boolean,
     )
+
     fun readAndVerifyArchive(verifyHashes: Boolean = true): ArchiveMetadata {
         val fhBytes = source.readExactAt(0L, 0x48)
         require(fhBytes.size == 0x48) { "Datei zu klein für RVZ/WIA-Header (${fhBytes.size} Bytes)." }
@@ -278,8 +279,7 @@ class RvzWiaDecoder(private val source: SeekableByteSource) {
                 )
             }
         }
-
-        val groups = mutableListOf<GroupEntry>()
+                val groups = mutableListOf<GroupEntry>()
         if (nGroups > 0 && groupOffset > 0L && groupSize > 0) {
             val entryBytes = if (isRvz) 12 else 8
             val compGroupBytes = source.readExactAt(groupOffset, groupSize)
@@ -481,6 +481,7 @@ class RvzWiaDecoder(private val source: SeekableByteSource) {
         val encHashBuf = ByteArray(HASH_SIZE)
         val encDataBuf = ByteArray(PAYLOAD_SIZE)
     }
+
     inner class DecoderSession(private val meta: ArchiveMetadata) {
         internal val chunkSize = meta.discHeader.chunkSize
         internal val sectorsPerGroup = chunkSize / SECTOR_SIZE
@@ -583,8 +584,7 @@ class RvzWiaDecoder(private val source: SeekableByteSource) {
                 }
             }
         }
-
-        private fun getRawGroupBytes(groupIdx: Int, expectedBytes: Int): ByteArray {
+                private fun getRawGroupBytes(groupIdx: Int, expectedBytes: Int): ByteArray {
             if (groupIdx == cachedRawGroupIdx && cachedRawBytes.size == expectedBytes) {
                 return cachedRawBytes
             }
@@ -650,6 +650,7 @@ class RvzWiaDecoder(private val source: SeekableByteSource) {
             cachedClusterBytes = encrypted
             return encrypted
         }
+
         internal fun buildEncryptedClusterConcurrent(
             part: PartitionRegion,
             clusterIdx: Long,
@@ -762,14 +763,9 @@ class RvzWiaDecoder(private val source: SeekableByteSource) {
             val compression = meta.discHeader.compression
             if (compression == CompressionType.PURGE && group.isCompressed) {
                 val parsed = parseExceptionLists(rawStored, 0, numExceptLists)
-                    ?: error("PURGE Exception-Liste in Gruppe #$groupIdx ungültig.")
-                val alignedStart = (parsed.nextOffset + 3) and -4
-                val payload = decompressPurge(
-                    compressed = rawStored,
-                    startOffset = alignedStart,
-                    expectedSize = expectedPayloadBytes,
-                )
-                return DecodedPartGroup(parsed.lists, payload)
+                val alignedStart = if (parsed != null) (parsed.nextOffset + 3) and -4 else 0
+                val payload = decompressPurge(rawStored, alignedStart, expectedPayloadBytes)
+                return DecodedPartGroup(parsed?.lists ?: emptyList(), payload)
             }
 
             val afterCompr = if (group.isCompressed) {
@@ -789,39 +785,25 @@ class RvzWiaDecoder(private val source: SeekableByteSource) {
                 if (fullUnpacked != null) {
                     val parsed = parseExceptionLists(fullUnpacked, 0, numExceptLists)
                     if (parsed != null) {
-                        val noPadRem = fullUnpacked.size - parsed.nextOffset
                         val padOffset = (parsed.nextOffset + 3) and -4
-                        val padRem = fullUnpacked.size - padOffset
-                        if (noPadRem == expectedPayloadBytes || padRem == expectedPayloadBytes) {
-                            val dataStart = if (noPadRem == expectedPayloadBytes) parsed.nextOffset else padOffset
-                            val payload = fullUnpacked.copyOfRange(dataStart, dataStart + expectedPayloadBytes)
-                            return DecodedPartGroup(parsed.lists, payload)
+                        val dataStart = if (fullUnpacked.size - parsed.nextOffset == expectedPayloadBytes) {
+                            parsed.nextOffset
+                        } else {
+                            padOffset
+                        }
+                        if (dataStart + expectedPayloadBytes <= fullUnpacked.size) {
+                            return DecodedPartGroup(
+                                parsed.lists,
+                                fullUnpacked.copyOfRange(dataStart, dataStart + expectedPayloadBytes),
+                            )
                         }
                     }
                 }
-
-                val parsedBefore = parseExceptionLists(afterCompr, 0, numExceptLists)
-                if (parsedBefore != null) {
-                    val directUnpacked = unpackRvzStream(afterCompr, parsedBefore.nextOffset, rvzEnd, expectedPayloadBytes)
-                    if (directUnpacked != null) {
-                        return DecodedPartGroup(parsedBefore.lists, directUnpacked)
-                    }
-                    val alignedBefore = (parsedBefore.nextOffset + 3) and -4
-                    if (alignedBefore != parsedBefore.nextOffset && alignedBefore <= rvzEnd) {
-                        val alignedUnpacked = unpackRvzStream(afterCompr, alignedBefore, rvzEnd, expectedPayloadBytes)
-                        if (alignedUnpacked != null) {
-                            return DecodedPartGroup(parsedBefore.lists, alignedUnpacked)
-                        }
-                    }
-                }
-
-                error("RVZ-Packing der Partitions-Gruppe #$groupIdx konnte nicht dekodiert werden.")
             }
 
             val parsed = parseExceptionLists(afterCompr, 0, numExceptLists)
-                ?: error("Exception-Liste in Partitions-Gruppe #$groupIdx ungültig.")
-
             val dataStart = when {
+                parsed == null -> 0
                 afterCompr.size - parsed.nextOffset == expectedPayloadBytes -> parsed.nextOffset
                 afterCompr.size - ((parsed.nextOffset + 3) and -4) == expectedPayloadBytes -> (parsed.nextOffset + 3) and -4
                 !group.isCompressed || compression == CompressionType.NONE -> (parsed.nextOffset + 3) and -4
@@ -833,8 +815,9 @@ class RvzWiaDecoder(private val source: SeekableByteSource) {
             if (avail > 0) {
                 System.arraycopy(afterCompr, dataStart, payload, 0, avail)
             }
-            return DecodedPartGroup(parsed.lists, payload)
+            return DecodedPartGroup(parsed?.lists ?: emptyList(), payload)
         }
+
         private fun encryptWiiCluster(
             decryptedPayloads: ByteArray,
             payloadOffset: Int,
